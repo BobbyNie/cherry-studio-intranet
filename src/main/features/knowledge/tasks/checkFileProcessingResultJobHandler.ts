@@ -97,7 +97,7 @@ export function createCheckFileProcessingResultJobHandler(
       }
 
       if (!isTerminalStatus(snapshot.status)) {
-        if (Date.now() - firstScheduledAt >= FILE_PROCESSING_MAX_WAIT_MS) {
+        if (snapshot.startedAt !== null && Date.now() - Date.parse(snapshot.startedAt) >= FILE_PROCESSING_MAX_WAIT_MS) {
           await cancelJobOrThrow(fileProcessingJobId, 'knowledge-file-processing-timeout')
           markItemFailed(itemId, `File processing job ${fileProcessingJobId} did not finish within 30 minutes`)
           reportKnowledgeProgress(ctx, 100, { stage: 'failed' })

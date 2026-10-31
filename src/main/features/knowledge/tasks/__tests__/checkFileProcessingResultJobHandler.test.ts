@@ -25,6 +25,7 @@ function createFileProcessingJobSnapshot(overrides: Partial<ReturnType<typeof cr
   const snapshot = createJobSnapshot({
     id: 'fp-job-1',
     type: 'file-processing.remote-poll',
+    startedAt: new Date().toISOString(),
     input: {
       feature: 'document_to_markdown',
       file: { kind: 'path', path: '/mock/feature.knowledgebase.data/kb-1/raw/source.pdf' },
@@ -167,17 +168,39 @@ describe('check-file-processing-result job handler', () => {
     })
   })
 
+  it.each([
+    { status: 'pending' as const, startedAt: null },
+    { status: 'running' as const, startedAt: new Date().toISOString() }
+  ])('does not charge queue wait against the $status processing timeout', async ({ status, startedAt }) => {
+    const handler = createCheckFileProcessingResultJobHandler(knowledgeLockManager as never, ingestionService)
+    knowledgeItemGetByIdMock.mockReturnValue(createFileItem())
+    getJobMock.mockResolvedValue(createFileProcessingJobSnapshot({ status, startedAt }))
+    const firstScheduledAt = Date.now() - 31 * 60 * 1000
+    const ctx = createCtx(createCheckPayload({ firstScheduledAt }))
+
+    await handler.execute(ctx)
+
+    expect(cancelMock).not.toHaveBeenCalled()
+    expect(knowledgeItemUpdateStatusMock).not.toHaveBeenCalled()
+    expect(ingestionService.scheduleFileProcessingCheck).toHaveBeenCalledWith('kb-1', FILE_ITEM_ID, 'fp-job-1', {
+      pollRound: 1,
+      firstScheduledAt,
+      parentJobId: 'job-1',
+      processedRelativePath: PROCESSED_RELATIVE_PATH
+    })
+  })
+
   it('marks the item failed when file processing exceeds the wait limit', async () => {
     const handler = createCheckFileProcessingResultJobHandler(knowledgeLockManager as never, ingestionService)
     knowledgeItemGetByIdMock.mockReturnValue(createFileItem())
-    getJobMock.mockResolvedValue(createFileProcessingJobSnapshot({ status: 'running' }))
-
-    const ctx = createCtx(
-      createCheckPayload({
-        pollRound: 360,
-        firstScheduledAt: Date.now() - 30 * 60 * 1000
+    getJobMock.mockResolvedValue(
+      createFileProcessingJobSnapshot({
+        status: 'running',
+        startedAt: new Date(Date.now() - 30 * 60 * 1000).toISOString()
       })
     )
+
+    const ctx = createCtx(createCheckPayload({ pollRound: 360 }))
     await handler.execute(ctx)
 
     expect(knowledgeItemUpdateStatusMock).toHaveBeenCalledWith(FILE_ITEM_ID, 'failed', {
