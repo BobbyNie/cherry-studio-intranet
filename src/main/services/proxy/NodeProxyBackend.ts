@@ -1,9 +1,14 @@
 import http from 'node:http'
 import https from 'node:https'
+import { syncBuiltinESMExports } from 'node:module'
+import { urlToHttpOptions } from 'node:url'
 
 import axios from 'axios'
 import { socksDispatcher } from 'fetch-socks'
 import { Dispatcher, EnvHttpProxyAgent, getGlobalDispatcher, setGlobalDispatcher } from 'undici'
+
+import { assertIntranetNetworkAllowed } from '@main/core/preboot/intranetNetworkPolicy'
+import { isPublicNetworkDisabled } from '@shared/utils/intranet'
 
 import { type NodeProxyLogger, ProxyBypassRuleMatcher } from './bypassRules'
 import type { ProxyEndpoint } from './proxyRouting'
@@ -37,7 +42,7 @@ class SelectiveDispatcher extends Dispatcher {
     try {
       await this.proxyDispatcher.close()
     } catch (error) {
-      this.logger?.error?.('Failed to close dispatcher:', error as Error)
+      this.logger?.error?.('Failed to close dispatcher:', error)
       void this.proxyDispatcher.destroy()
     }
   }
@@ -46,7 +51,7 @@ class SelectiveDispatcher extends Dispatcher {
     try {
       await this.proxyDispatcher.destroy()
     } catch (error) {
-      this.logger?.error?.('Failed to destroy dispatcher:', error as Error)
+      this.logger?.error?.('Failed to destroy dispatcher:', error)
     }
   }
 }
@@ -61,6 +66,7 @@ export class NodeProxyBackend {
   private readonly originalHttpRequest: typeof http.request
   private readonly originalHttpsGet: typeof https.get
   private readonly originalHttpsRequest: typeof https.request
+  private readonly originalFetch: typeof globalThis.fetch
   private readonly originalAxiosAdapter
 
   constructor(private logger?: NodeProxyLogger) {
@@ -70,6 +76,7 @@ export class NodeProxyBackend {
     this.originalHttpRequest = http.request
     this.originalHttpsGet = https.get
     this.originalHttpsRequest = https.request
+    this.originalFetch = globalThis.fetch
     this.originalAxiosAdapter = axios.defaults.adapter
   }
 
@@ -103,29 +110,31 @@ export class NodeProxyBackend {
     const previousAgents = this.httpProxyAgents
     this.httpProxyAgents = agents
 
-    if (!agents) {
+    if (!agents && !isPublicNetworkDisabled()) {
       http.get = this.originalHttpGet
       http.request = this.originalHttpRequest
       https.get = this.originalHttpsGet
       https.request = this.originalHttpsRequest
     } else {
-      http.get = this.bindHttpMethod(this.originalHttpGet, agents.http)
-      http.request = this.bindHttpMethod(this.originalHttpRequest, agents.http)
-      https.get = this.bindHttpMethod(this.originalHttpsGet, agents.https)
-      https.request = this.bindHttpMethod(this.originalHttpsRequest, agents.https)
+      http.get = this.bindHttpMethod(this.originalHttpGet, agents?.http)
+      http.request = this.bindHttpMethod(this.originalHttpRequest, agents?.http)
+      https.get = this.bindHttpMethod(this.originalHttpsGet, agents?.https, 'https:')
+      https.request = this.bindHttpMethod(this.originalHttpsRequest, agents?.https, 'https:')
     }
+
+    syncBuiltinESMExports()
 
     for (const agent of new Set(previousAgents ? [previousAgents.http, previousAgents.https] : [])) {
       try {
         agent.destroy()
       } catch (error) {
-        this.logger?.error?.('Failed to destroy proxy agent:', error as Error)
+        this.logger?.error?.('Failed to destroy proxy agent:', error)
       }
     }
   }
 
   // oxlint-disable-next-line @typescript-eslint/no-unsafe-function-type
-  private bindHttpMethod(originalMethod: Function, agent: http.Agent) {
+  private bindHttpMethod(originalMethod: Function, agent: http.Agent | undefined, defaultProtocol = 'http:') {
     return (...args: any[]) => {
       let url: string | URL | undefined
       let options: http.RequestOptions | https.RequestOptions
@@ -145,21 +154,58 @@ export class NodeProxyBackend {
         callback = args[1]
       }
 
-      if (url && this.proxyBypassRuleMatcher.isByPass(url.toString(), this.logger)) {
-        return originalMethod(url, options, callback)
+      const targetOptions = url
+        ? { ...urlToHttpOptions(typeof url === 'string' ? new URL(url) : url), ...options }
+        : options
+      const defaultAgent =
+        targetOptions._defaultAgent || (defaultProtocol === 'https:' ? https.globalAgent : http.globalAgent)
+      const protocol = targetOptions.protocol || (Reflect.get(defaultAgent, 'protocol') as string)
+      const hostname = targetOptions.hostname || targetOptions.host || 'localhost'
+      const host = hostname.includes(':') && !hostname.startsWith('[') ? `[${hostname}]` : hostname
+      const targetAgent = typeof targetOptions.agent === 'boolean' ? defaultAgent : targetOptions.agent || defaultAgent
+      const port =
+        targetOptions.port || targetOptions.defaultPort || (Reflect.get(targetAgent, 'defaultPort') as number) || 80
+
+      if (isPublicNetworkDisabled()) assertIntranetNetworkAllowed(`${protocol}//${host}:${port}`)
+      if (!agent || this.proxyBypassRuleMatcher.isByPass(`${protocol}//${host}:${port}`, this.logger)) {
+        return url ? originalMethod(url, options, callback) : originalMethod(options, callback)
       }
       if (options.agent instanceof https.Agent) {
-        ;(agent as https.Agent).options.rejectUnauthorized = options.agent.options.rejectUnauthorized
+        // Per-request TLS option — mutating the shared proxy agent would leak
+        // the caller's rejectUnauthorized to later unrelated requests.
+        const tlsStance = options.agent.options.rejectUnauthorized
+        if (typeof tlsStance === 'boolean') {
+          ;(options as https.RequestOptions).rejectUnauthorized = tlsStance
+        }
       }
       options.agent = agent
       return url ? originalMethod(url, options, callback) : originalMethod(options, callback)
     }
   }
 
+  private guardDispatcher(dispatcher: Dispatcher): Dispatcher {
+    if (!isPublicNetworkDisabled()) return dispatcher
+    return dispatcher.compose((dispatch) => (options, handler) => {
+      assertIntranetNetworkAllowed(new URL(options.path, options.origin))
+      return dispatch(options, handler)
+    })
+  }
+
   private setGlobalFetchProxy(endpoint: ProxyEndpoint | null): void {
+    globalThis.fetch = isPublicNetworkDisabled()
+      ? (input, init) => {
+          const options = init as (RequestInit & { dispatcher?: Dispatcher }) | undefined
+          return this.originalFetch(
+            input,
+            options?.dispatcher
+              ? ({ ...options, dispatcher: this.guardDispatcher(options.dispatcher) } as RequestInit)
+              : init
+          )
+        }
+      : this.originalFetch
     if (!endpoint) {
-      setGlobalDispatcher(this.originalGlobalDispatcher)
-      globalDispatcherRegistry[SOCKS_DISPATCHER_SYMBOL] = this.originalSocksDispatcher
+      setGlobalDispatcher(this.guardDispatcher(this.originalGlobalDispatcher))
+      globalDispatcherRegistry[SOCKS_DISPATCHER_SYMBOL] = this.guardDispatcher(this.originalSocksDispatcher)
       void this.proxyDispatcher?.close()
       this.proxyDispatcher = null
       axios.defaults.adapter = this.originalAxiosAdapter
@@ -168,13 +214,16 @@ export class NodeProxyBackend {
 
     axios.defaults.adapter = 'fetch'
     if (endpoint.kind === 'http') {
+      // NO_PROXY is disabled for the in-process agent: undici's NO_PROXY matching is flat, so it
+      // would outvote the ordered `<-loopback>` semantics. SelectiveDispatcher's matcher is the
+      // single bypass decision here; child processes still get NO_PROXY through the environment.
       this.proxyDispatcher = new SelectiveDispatcher(
-        new EnvHttpProxyAgent(),
+        new EnvHttpProxyAgent({ noProxy: '' }),
         this.originalGlobalDispatcher,
         (origin) => this.proxyBypassRuleMatcher.isByPass(origin, this.logger),
         this.logger
       )
-      setGlobalDispatcher(this.proxyDispatcher)
+      setGlobalDispatcher(this.guardDispatcher(this.proxyDispatcher))
       return
     }
 
@@ -190,7 +239,7 @@ export class NodeProxyBackend {
       (origin) => this.proxyBypassRuleMatcher.isByPass(origin, this.logger),
       this.logger
     )
-    setGlobalDispatcher(this.proxyDispatcher)
-    globalDispatcherRegistry[SOCKS_DISPATCHER_SYMBOL] = this.proxyDispatcher
+    setGlobalDispatcher(this.guardDispatcher(this.proxyDispatcher))
+    globalDispatcherRegistry[SOCKS_DISPATCHER_SYMBOL] = this.guardDispatcher(this.proxyDispatcher)
   }
 }

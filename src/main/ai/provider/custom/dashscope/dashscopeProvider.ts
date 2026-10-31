@@ -2,6 +2,7 @@ import { OpenAICompatibleChatLanguageModel, OpenAICompatibleEmbeddingModel } fro
 import type { EmbeddingModelV3, ImageModelV3, LanguageModelV3, ProviderV3, RerankingModelV3 } from '@ai-sdk/provider'
 import type { FetchFunction } from '@ai-sdk/provider-utils'
 import { loadApiKey, withoutTrailingSlash } from '@ai-sdk/provider-utils'
+
 import { OpenAICompatibleRerankingModel } from '@cherrystudio/ai-sdk-provider'
 
 import { createImageGenerationModel, type ImageGenerationTransport } from '../imageGenerationModel'
@@ -52,7 +53,11 @@ const getDashScopeRerankBaseURL = (baseURL: string) => {
 export function buildDashScopeTransport(settings: DashScopeProviderSettings): ImageGenerationTransport {
   return createDashScopeTransport({
     apiKey: settings.apiKey ?? '',
-    imageBaseURL: settings.imageBaseURL || DEFAULT_DASHSCOPE_IMAGE_BASE_URL
+    imageBaseURL: settings.imageBaseURL || DEFAULT_DASHSCOPE_IMAGE_BASE_URL,
+    // Route native image traffic through the same proxy-aware fetch and
+    // provider headers the chat models use.
+    fetch: settings.fetch,
+    headers: settings.headers
   })
 }
 
@@ -118,5 +123,5 @@ export function createDashScopeProvider(settings: DashScopeProviderSettings = {}
       fetch: customFetch
     })
 
-  return provider as DashScopeProvider
+  return provider
 }

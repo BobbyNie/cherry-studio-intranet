@@ -2,15 +2,19 @@ import { spawn } from 'node:child_process'
 import { lstatSync, statSync } from 'node:fs'
 import path from 'node:path'
 
+import { app } from 'electron'
+
 import { application } from '@application'
 import { loggerService } from '@logger'
+import { isMac } from '@main/core/platform'
 import { safeOpen, showInFolder } from '@main/services/file'
 import { isSafeExternalUrl } from '@main/utils/externalUrlSafety'
+import { realpath } from '@main/utils/file'
+import { openExternal } from '@main/utils/openExternal'
 import { removeEnvProxy } from '@main/utils/processRunner'
 import type { ExternalOpenTarget, ExternalOpenTargetResult } from '@shared/types/externalApp'
 import { type AbsoluteFilePath, AbsoluteFilePathSchema } from '@shared/types/file'
 import { isDangerExt, normalizeExt } from '@shared/utils/file'
-import { app, shell } from 'electron'
 
 import { resolveDefaultApplication } from './defaultApplication'
 
@@ -18,6 +22,8 @@ const SYSTEM_DEFAULT_TARGET_ID = 'system_default'
 const FILE_MANAGER_TARGET_ID = 'file_manager'
 const KNOWN_TARGET_PREFIX = 'known:'
 const CACHE_DURATION_MS = 5 * 60 * 1000
+const INSTALLED_APPS_CACHE_KEY = 'external-app:installed-apps'
+const openTargetsCacheKey = (key: string) => `external-app:open-targets:${key}`
 const logger = loggerService.withContext('ExternalAppService')
 
 type KnownExternalAppId = 'vscode' | 'cursor' | 'zed' | 'wt'
@@ -68,9 +74,6 @@ const SUPPORTED_EXTERNAL_APPS = [
 ] satisfies readonly KnownExternalAppConfig[]
 
 export class ExternalAppService {
-  private installedAppsCache: { apps: InstalledKnownExternalApp[]; timestamp: number } | null = null
-  private readonly openTargetsCache = new Map<string, { result: ExternalOpenTargetResult; timestamp: number }>()
-
   async listOpenTargets(
     inputPath: string,
     pathKindHint?: ExternalOpenTargetPathKind
@@ -78,16 +81,27 @@ export class ExternalAppService {
     const targetPath = this.resolveTargetPath(inputPath)
     const pathKind = this.getPathKind(targetPath, pathKindHint)
     const cacheKey = this.getCacheKey(targetPath, pathKind)
-    const cached = this.openTargetsCache.get(cacheKey)
-    if (cached && Date.now() - cached.timestamp < CACHE_DURATION_MS) return cached.result
+    const cacheService = application.get('CacheService')
+    const cached = cacheService.get<ExternalOpenTargetResult>(openTargetsCacheKey(cacheKey))
+    if (cached) return cached
 
     const result = pathKind === 'directory' ? await this.listDirectoryTargets() : await this.listFileTargets(targetPath)
-    this.openTargetsCache.set(cacheKey, { result, timestamp: Date.now() })
+    cacheService.set(openTargetsCacheKey(cacheKey), result, CACHE_DURATION_MS)
     return result
   }
 
   async openTarget(inputPath: string, targetId: string, pathKindHint?: ExternalOpenTargetPathKind): Promise<void> {
     const targetPath = this.resolveTargetPath(inputPath)
+    if (targetId.startsWith(KNOWN_TARGET_PREFIX)) {
+      const pathKind = this.getPathKind(targetPath, pathKindHint)
+      const apps = await this.detectInstalledApps()
+      const app = apps.find(
+        (item) => item.id === targetId.slice(KNOWN_TARGET_PREFIX.length) && item.pathKinds.includes(pathKind)
+      )
+      if (!app) throw new Error(`Open target "${targetId}" is not available for this path`)
+      await this.openKnownApplication(app.id, targetPath, pathKind)
+      return
+    }
     const result = await this.listOpenTargets(targetPath, pathKindHint)
     const target = result.targets.find((item) => item.id === targetId)
     if (!target) throw new Error(`Open target "${targetId}" is not available for this path`)
@@ -99,14 +113,6 @@ export class ExternalAppService {
     if (target.id === FILE_MANAGER_TARGET_ID) {
       if (result.pathKind === 'file') await showInFolder(targetPath)
       else await safeOpen(targetPath)
-      return
-    }
-    if (target.id.startsWith(KNOWN_TARGET_PREFIX)) {
-      await this.openKnownApplication(
-        target.id.slice(KNOWN_TARGET_PREFIX.length) as KnownExternalAppId,
-        targetPath,
-        result.pathKind
-      )
       return
     }
     throw new Error(`Open target "${targetId}" cannot be launched on this platform`)
@@ -136,9 +142,21 @@ export class ExternalAppService {
       this.detectInstalledApps(),
       dangerous ? Promise.resolve(null) : resolveDefaultApplication(targetPath)
     ])
-    const applicationTargets = installedApps
-      .filter((item) => item.kind === 'application' && item.pathKinds.includes('file'))
-      .map((item) => this.toKnownTarget(item))
+    const defaultApplicationPath =
+      isMac && defaultApplication?.path ? await this.resolveApplicationPath(defaultApplication.path) : null
+    const compatibleApps = installedApps.filter(
+      (item) => item.kind === 'application' && item.pathKinds.includes('file')
+    )
+    const applicationTargets = (
+      await Promise.all(
+        compatibleApps.map(async (item) => {
+          if (defaultApplicationPath && (await this.resolveApplicationPath(item.path)) === defaultApplicationPath) {
+            return null
+          }
+          return this.toKnownTarget(item)
+        })
+      )
+    ).filter((item) => item !== null)
     const targets: ExternalOpenTarget[] = [
       ...(dangerous
         ? []
@@ -146,7 +164,8 @@ export class ExternalAppService {
             {
               id: SYSTEM_DEFAULT_TARGET_ID,
               kind: 'system_default' as const,
-              ...defaultApplication
+              ...(defaultApplication?.name ? { name: defaultApplication.name } : {}),
+              ...(defaultApplication?.iconDataUrl ? { iconDataUrl: defaultApplication.iconDataUrl } : {})
             }
           ]),
       { id: FILE_MANAGER_TARGET_ID, kind: 'file_manager' },
@@ -160,10 +179,21 @@ export class ExternalAppService {
     }
   }
 
-  private async detectInstalledApps(): Promise<InstalledKnownExternalApp[]> {
-    if (this.installedAppsCache && Date.now() - this.installedAppsCache.timestamp < CACHE_DURATION_MS) {
-      return this.installedAppsCache.apps
+  private async resolveApplicationPath(applicationPath: string): Promise<AbsoluteFilePath | null> {
+    if (!path.posix.isAbsolute(applicationPath)) return null
+    const validated = AbsoluteFilePathSchema.safeParse(applicationPath)
+    if (!validated.success) return null
+    try {
+      return await realpath(validated.data)
+    } catch {
+      return null
     }
+  }
+
+  private async detectInstalledApps(): Promise<InstalledKnownExternalApp[]> {
+    const cacheService = application.get('CacheService')
+    const cached = cacheService.get<InstalledKnownExternalApp[]>(INSTALLED_APPS_CACHE_KEY)
+    if (cached) return cached
 
     const apps = (
       await Promise.all(
@@ -183,7 +213,7 @@ export class ExternalAppService {
     logger.debug('Detected external applications', {
       apps: apps.map(({ id, path: applicationPath }) => ({ id, path: applicationPath }))
     })
-    this.installedAppsCache = { apps, timestamp: Date.now() }
+    cacheService.set(INSTALLED_APPS_CACHE_KEY, apps, CACHE_DURATION_MS)
     return apps
   }
 
@@ -214,7 +244,7 @@ export class ExternalAppService {
   }
 
   private getCacheKey(targetPath: AbsoluteFilePath, pathKind: 'file' | 'directory'): string {
-    return pathKind === 'directory' ? pathKind : `file:${normalizeExt(path.extname(targetPath)) ?? 'no_extension'}`
+    return pathKind === 'directory' ? pathKind : `file:${targetPath}`
   }
 
   private detectExecutableApp(config: KnownExternalAppConfig): InstalledKnownExternalApp | null {
@@ -243,7 +273,7 @@ export class ExternalAppService {
         throw new Error(`External application URL for "${appId}" failed safety validation`)
       }
       try {
-        await shell.openExternal(url)
+        await openExternal(url)
       } catch (error) {
         logger.error('Failed to open target with external application', { appId, targetPath, error })
         throw error

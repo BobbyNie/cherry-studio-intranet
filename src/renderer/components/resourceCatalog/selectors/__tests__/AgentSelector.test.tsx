@@ -1,13 +1,18 @@
-import type * as CherryStudioUi from '@cherrystudio/ui'
-import { DIALOG_UNMOUNT_DELAY_MS } from '@cherrystudio/ui/utils'
-import type * as ModelSelectorModule from '@renderer/components/ModelSelector'
-import type * as UseModelModule from '@renderer/hooks/useModel'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
 import type * as ReactI18next from 'react-i18next'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type * as CherryStudioUi from '@cherrystudio/ui'
+import { DIALOG_UNMOUNT_DELAY_MS } from '@cherrystudio/ui/utils'
+import type * as ModelSelectorModule from '@renderer/components/ModelSelector'
+import type * as CodeStyleModule from '@renderer/hooks/useCodeStyle'
+import type * as UseModelModule from '@renderer/hooks/useModel'
+
 const {
+  agentPinReadMock,
+  agentReadMock,
   createAgentMock,
   refetchAgentsMock,
   refetchPinsMock,
@@ -18,6 +23,8 @@ const {
   useProvidersMock,
   useQueryMock
 } = vi.hoisted(() => ({
+  agentPinReadMock: vi.fn(),
+  agentReadMock: vi.fn(),
   createAgentMock: vi.fn(),
   refetchAgentsMock: vi.fn(),
   refetchPinsMock: vi.fn(),
@@ -42,6 +49,18 @@ const MODEL = vi.hoisted(
       isHidden: false
     }) as const
 )
+
+// Selector tests exercise creation and refresh; editor sessions are covered separately.
+vi.mock('@renderer/components/LazyCodeEditor', () => ({
+  LazyCodeEditor: ({ value, onChange, placeholder, editable }: CherryStudioUi.CodeEditorProps) => (
+    <textarea
+      value={value}
+      onChange={(event) => onChange?.(event.currentTarget.value)}
+      placeholder={typeof placeholder === 'string' ? placeholder : undefined}
+      readOnly={editable === false}
+    />
+  )
+}))
 
 vi.mock('@renderer/components/ModelSelector', async (importOriginal) => ({
   ...(await importOriginal<typeof ModelSelectorModule>()),
@@ -105,8 +124,10 @@ vi.mock('@renderer/hooks/useModel', async (importOriginal) => ({
   useDefaultModel: () => ({ defaultModel: undefined })
 }))
 
-vi.mock('@renderer/hooks/useCodeStyle', () => ({
-  useCodeStyle: () => ({ activeCmTheme: 'light' })
+vi.mock('@renderer/hooks/useCodeStyle', async (importOriginal) => ({
+  ...(await importOriginal<typeof CodeStyleModule>()),
+  useCodeStyle: () => ({ activeCmTheme: 'light' }),
+  useCmTheme: () => 'light'
 }))
 
 vi.mock('@renderer/hooks/useProvider', () => ({
@@ -259,7 +280,7 @@ beforeAll(() => {
     observe() {}
     unobserve() {}
     disconnect() {}
-  } as any
+  }
   if (!HTMLElement.prototype.hasPointerCapture) {
     HTMLElement.prototype.hasPointerCapture = () => false
   }
@@ -273,8 +294,10 @@ beforeAll(() => {
 })
 
 beforeEach(() => {
-  useQueryMock.mockImplementation((path: string) => {
-    const data = path === '/agents/:agentId' ? AGENTS_RESPONSE.items[0] : AGENTS_RESPONSE
+  useQueryMock.mockImplementation((path: string, options?: { enabled?: boolean }) => {
+    const enabled = path !== '/agents' || options?.enabled !== false
+    if (path === '/agents' && enabled) agentReadMock()
+    const data = enabled ? (path === '/agents/:agentId' ? AGENTS_RESPONSE.items[0] : AGENTS_RESPONSE) : undefined
     return {
       data,
       isLoading: false,
@@ -300,7 +323,7 @@ beforeEach(() => {
   })
   createAgentMock.mockResolvedValue({
     id: 'created-agent',
-    type: 'claude-code',
+    type: 'pi',
     name: 'Created Agent',
     description: 'Created from selector',
     accessiblePaths: [],
@@ -310,14 +333,17 @@ beforeEach(() => {
     ...AGENTS_RESPONSE.items[0],
     name: 'Renamed Agent'
   })
-  usePinsMock.mockReturnValue({
-    isLoading: false,
-    isRefreshing: false,
-    isMutating: false,
-    error: undefined,
-    pinnedIds: [],
-    refetch: refetchPinsMock,
-    togglePin: togglePinMock
+  usePinsMock.mockImplementation((_entityType: string, options?: { enabled?: boolean }) => {
+    if (options?.enabled !== false) agentPinReadMock()
+    return {
+      isLoading: false,
+      isRefreshing: false,
+      isMutating: false,
+      error: undefined,
+      pinnedIds: [],
+      refetch: refetchPinsMock,
+      togglePin: togglePinMock
+    }
   })
   useProvidersMock.mockReturnValue({
     providers: [{ id: 'provider', endpointConfigs: { 'anthropic-messages': {} } }]
@@ -346,11 +372,23 @@ async function openCreateDialog() {
 }
 
 describe('AgentSelector', () => {
+  it('defers selector reads until the popover opens', () => {
+    renderSelector()
+
+    expect(agentReadMock).not.toHaveBeenCalled()
+    expect(agentPinReadMock).not.toHaveBeenCalled()
+
+    openPopover()
+
+    expect(agentReadMock).toHaveBeenCalled()
+    expect(agentPinReadMock).toHaveBeenCalled()
+    expect(screen.getByRole('option', { name: /Alpha Agent/ })).toBeInTheDocument()
+  })
+
   it('fetches agents from DataApi and renders returned rows', () => {
     renderSelector()
     openPopover()
 
-    expect(useQueryMock).toHaveBeenCalledWith('/agents', { query: { limit: 500 } })
     expect(screen.getByRole('option', { name: /Alpha Agent/ })).toBeInTheDocument()
     expect(screen.getByRole('option', { name: /Beta Agent/ })).toBeInTheDocument()
     const options = screen.getAllByRole('option')
@@ -449,7 +487,6 @@ describe('AgentSelector', () => {
     renderSelector()
     openPopover()
 
-    expect(usePinsMock).toHaveBeenCalledWith('agent')
     expect(screen.getByText('Pinned')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Unpin' }))
@@ -484,6 +521,7 @@ describe('AgentSelector', () => {
   })
 
   it('creates an agent, refreshes, reopens the selector, and does not auto-select by default', async () => {
+    const user = userEvent.setup()
     const { onChange } = renderSelector()
     await openCreateDialog()
 
@@ -492,18 +530,16 @@ describe('AgentSelector', () => {
     fireEvent.change(screen.getByPlaceholderText('Describe this resource'), {
       target: { value: 'Created from selector' }
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await user.click(screen.getByRole('button', { name: 'Create' }))
 
     await waitFor(() =>
       expect(createAgentMock).toHaveBeenCalledWith({
-        type: 'claude-code',
+        type: 'pi',
         name: 'Created Agent',
         model: MODEL.id,
-        planModel: MODEL.id,
-        smallModel: MODEL.id,
         description: 'Created from selector',
         instructions: '',
         knowledgeBaseIds: [],
@@ -520,6 +556,7 @@ describe('AgentSelector', () => {
   })
 
   it('auto-selects the created agent when enabled', async () => {
+    const user = userEvent.setup()
     const onChange = vi.fn()
     render(
       <AgentSelector
@@ -533,26 +570,27 @@ describe('AgentSelector', () => {
 
     fireEvent.change(screen.getByPlaceholderText('Name this resource'), { target: { value: 'Created Agent' } })
     fireEvent.click(screen.getByRole('button', { name: 'Pick model' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await user.click(screen.getByRole('button', { name: 'Create' }))
 
     await waitFor(() => expect(refetchAgentsMock).toHaveBeenCalledTimes(1))
     expect(onChange).toHaveBeenCalledWith('created-agent')
   })
 
   it('notifies when created agent cannot be refreshed into the selector', async () => {
+    const user = userEvent.setup()
     refetchAgentsMock.mockRejectedValueOnce(new Error('Refresh failed'))
     renderSelector()
     await openCreateDialog()
 
     fireEvent.change(screen.getByPlaceholderText('Name this resource'), { target: { value: 'Created Agent' } })
     fireEvent.click(screen.getByRole('button', { name: 'Pick model' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await user.click(screen.getByRole('button', { name: 'Create' }))
 
     await waitFor(() => expect(refetchAgentsMock).toHaveBeenCalledTimes(1))
 

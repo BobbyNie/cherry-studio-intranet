@@ -1,3 +1,7 @@
+import type { FC, RefObject } from 'react'
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
+import { useHotkeys } from 'react-hotkeys-hook'
+
 /**
  * In-conversation search for one virtualized MessageList.
  *
@@ -10,9 +14,6 @@ import { useCommandHandler } from '@renderer/hooks/command'
 import { useIsActiveTab } from '@renderer/hooks/tab'
 import { findRangesInScope, supportsCustomHighlights } from '@renderer/utils/contentSearch'
 import type { CherryMessagePart } from '@shared/data/types/message'
-import type { FC, RefObject } from 'react'
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
-import { useHotkeys } from 'react-hotkeys-hook'
 
 import type { MessageListItem } from '../types'
 import { computeMessageSearchMatches, type MessageSearchMatch, type MessageTextSearchMatch } from './messageSearch'
@@ -32,6 +33,7 @@ interface Props {
   messages: MessageListItem[]
   partsByMessageId: Record<string, CherryMessagePart[]>
   renderUserTextAsMarkdown: boolean
+  keepIntermediateAssistantText?: boolean
   excludedMessageIds: ReadonlySet<string>
   isStreaming: boolean
   /** Virtua-aware scroll to the message's visual group. */
@@ -74,6 +76,7 @@ export const MessageListSearch: FC<Props> = ({
   messages,
   partsByMessageId,
   renderUserTextAsMarkdown,
+  keepIntermediateAssistantText,
   excludedMessageIds,
   isStreaming,
   locateMessage,
@@ -109,6 +112,7 @@ export const MessageListSearch: FC<Props> = ({
             wholeWord,
             includeUser,
             renderUserTextAsMarkdown,
+            keepIntermediateAssistantText,
             excludedMessageIds
           })
         : EMPTY_MATCHES,
@@ -117,6 +121,7 @@ export const MessageListSearch: FC<Props> = ({
       enabled,
       excludedMessageIds,
       includeUser,
+      keepIntermediateAssistantText,
       searchMessages,
       searchParts,
       renderUserTextAsMarkdown,

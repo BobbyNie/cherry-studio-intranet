@@ -1,6 +1,7 @@
+import { describe, expect, it } from 'vitest'
+
 import type { ModelCapability } from '@cherrystudio/provider-registry'
 import { type Model, MODEL_CAPABILITY } from '@shared/data/types/model'
-import { describe, expect, it } from 'vitest'
 
 import {
   hasImageInput,
@@ -11,16 +12,15 @@ import {
   VisionRoutingError
 } from '../visionRouting'
 
-const model = (capabilities: ModelCapability[]): Model =>
-  ({
-    id: 'intranet::vision',
-    providerId: 'intranet',
-    name: 'Vision',
-    capabilities,
-    supportsStreaming: true,
-    isEnabled: true,
-    isHidden: false
-  }) as Model
+const model = (capabilities: ModelCapability[]): Model => ({
+  id: 'intranet::vision',
+  providerId: 'intranet',
+  name: 'Vision',
+  capabilities,
+  supportsStreaming: true,
+  isEnabled: true,
+  isHidden: false
+})
 
 describe('vision routing', () => {
   it('accepts vision chat models and rejects pure image generation models', () => {
@@ -54,7 +54,7 @@ describe('vision routing', () => {
 
   it('does not mutate UI messages while injecting context', () => {
     const messages = [{ id: '1', role: 'user', parts: [{ type: 'text', text: 'question' }] }] as never[]
-    const routed = injectVisionAnalysisIntoUiMessages(messages as any, 'analysis') as any
+    const routed = injectVisionAnalysisIntoUiMessages(messages, 'analysis') as any
     expect((messages[0] as any).parts).toHaveLength(1)
     expect(routed[0].parts).toHaveLength(1)
     expect(routed[0].parts[0].text).toContain('analysis')

@@ -1,7 +1,8 @@
+import { createFileRoute, Navigate } from '@tanstack/react-router'
+
 import { SettingsContentColumn } from '@renderer/components/SettingsPrimitives'
 import McpMarketList from '@renderer/pages/settings/McpSettings/McpMarketList'
 import { isMarketplaceDisabled } from '@shared/utils/intranet'
-import { createFileRoute, Navigate } from '@tanstack/react-router'
 
 const MarketplacesWrapper = () =>
   isMarketplaceDisabled() ? (

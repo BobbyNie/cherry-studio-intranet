@@ -1,11 +1,17 @@
+import fs from 'fs/promises'
 /**
  * IPC handler for migration communication between Main and Renderer
  */
+import path from 'path'
+
+import { app, dialog, ipcMain, type IpcMainInvokeEvent, shell } from 'electron'
+import * as z from 'zod'
 
 import type { MigrationPaths } from '@data/migration/v2/core/MigrationPaths'
 import type { VersionBlockReason } from '@data/migration/v2/core/versionPolicy'
 import { loggerService } from '@logger'
 import { validateSender } from '@main/core/security/validateSender'
+import { openExternal } from '@main/utils/openExternal'
 import {
   type MigrationDiagnosticSavePayload,
   type MigrationDiagnosticSaveResult,
@@ -18,10 +24,6 @@ import {
   type PreparedMigrationExportPaths,
   type StartMigrationPayload
 } from '@shared/data/migration/v2/types'
-import { app, dialog, ipcMain, type IpcMainInvokeEvent, shell } from 'electron'
-import fs from 'fs/promises'
-import path from 'path'
-import * as z from 'zod'
 
 import { migrationEngine } from '../core/MigrationEngine'
 import { isValidLocalDate } from '../utils/localDate'
@@ -288,7 +290,7 @@ export function registerMigrationIpcHandlers(paths: MigrationPaths): void {
   ipcMain.handle(MigrationIpcChannels.OpenDownloadPage, async (event: IpcMainInvokeEvent, language: unknown) => {
     assertMigrationWindowSender(event)
     try {
-      await shell.openExternal(resolveV1DownloadUrl(language))
+      await openExternal(resolveV1DownloadUrl(language))
       return true
     } catch (error) {
       logger.warn('Failed to open v1 download page', error as Error)

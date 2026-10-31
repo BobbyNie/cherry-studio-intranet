@@ -1,13 +1,17 @@
+import { MockMainCacheServiceUtils } from '@test-mocks/main/CacheService'
+import { beforeEach, type Mocked, vi } from 'vitest'
+
 import type { JobContext } from '@main/core/job/types'
 import type * as FsUtils from '@main/utils/file'
 import type { JobSnapshot } from '@shared/data/api/schemas/jobs'
 import type { KnowledgeBase, KnowledgeItemOf } from '@shared/data/types/knowledge'
 import type { PosixRelativeFilePath } from '@shared/utils/file'
-import { MockMainCacheServiceUtils } from '@test-mocks/main/CacheService'
-import { beforeEach, type Mocked, vi } from 'vitest'
 
 import type { KnowledgeItemScheduler } from '../../ingestion/KnowledgeIngestionService'
 import type * as PathStorage from '../../pathStorage'
+import type * as DirectorySource from '../../pipeline/sources/directory'
+import type * as NoteSnapshot from '../../pipeline/sources/noteSnapshot'
+import type * as UrlSnapshot from '../../pipeline/sources/urlSnapshot'
 
 const mocks = vi.hoisted(() => ({
   cancelMock: vi.fn(),
@@ -29,10 +33,15 @@ const mocks = vi.hoisted(() => ({
   knowledgeItemUpdateSnapshotRelativePathMock: vi.fn(),
   listMock: vi.fn(),
   loadKnowledgeItemDocumentsMock: vi.fn(),
-  prepareKnowledgeItemMock: vi.fn(),
+  pinDirectoryPathPrefixMock: vi.fn(),
+  createExpandedDirectoryChildrenMock: vi.fn(),
+  expandDirectoryOwnerToTreeMock: vi.fn(),
+  prepareFileCopyIntoKnowledgeBaseAtMock: vi.fn(),
   fetchKnowledgeWebPageMock: vi.fn(),
   captureUrlSnapshotFileMock: vi.fn(),
   captureNoteSnapshotFileMock: vi.fn(),
+  copyFileIntoKnowledgeBaseAtMock: vi.fn(),
+  writeFileIntoKnowledgeBaseAtMock: vi.fn(),
   rebuildMaterialMock: vi.fn(),
   deleteMaterialsMock: vi.fn(),
   reclaimSpaceMock: vi.fn(),
@@ -64,10 +73,15 @@ export const {
   knowledgeItemUpdateSnapshotRelativePathMock,
   listMock,
   loadKnowledgeItemDocumentsMock,
-  prepareKnowledgeItemMock,
+  pinDirectoryPathPrefixMock,
+  createExpandedDirectoryChildrenMock,
+  expandDirectoryOwnerToTreeMock,
+  prepareFileCopyIntoKnowledgeBaseAtMock,
   fetchKnowledgeWebPageMock,
   captureUrlSnapshotFileMock,
   captureNoteSnapshotFileMock,
+  copyFileIntoKnowledgeBaseAtMock,
+  writeFileIntoKnowledgeBaseAtMock,
   rebuildMaterialMock,
   deleteMaterialsMock,
   reclaimSpaceMock,
@@ -143,18 +157,28 @@ vi.mock('../../pipeline/readers/KnowledgeReader', () => ({
 }))
 
 vi.mock('../prepareItem', () => ({
-  prepareKnowledgeItem: prepareKnowledgeItemMock
+  pinDirectoryPathPrefix: pinDirectoryPathPrefixMock,
+  createExpandedDirectoryChildren: createExpandedDirectoryChildrenMock
+}))
+
+vi.mock('../../pipeline/sources/directory', async () => ({
+  ...(await vi.importActual<typeof DirectorySource>('../../pipeline/sources/directory')),
+  expandDirectoryOwnerToTree: expandDirectoryOwnerToTreeMock
 }))
 
 vi.mock('../../pipeline/sources/url', () => ({
   fetchKnowledgeWebPage: fetchKnowledgeWebPageMock
 }))
 
-vi.mock('../../pipeline/sources/urlSnapshot', () => ({
+// Only the capture entry points are stubbed; the pure snapshot builders stay real so
+// re-acquisition produces the same bytes the first-index path would.
+vi.mock('../../pipeline/sources/urlSnapshot', async () => ({
+  ...(await vi.importActual<typeof UrlSnapshot>('../../pipeline/sources/urlSnapshot')),
   captureUrlSnapshotFile: captureUrlSnapshotFileMock
 }))
 
-vi.mock('../../pipeline/sources/noteSnapshot', () => ({
+vi.mock('../../pipeline/sources/noteSnapshot', async () => ({
+  ...(await vi.importActual<typeof NoteSnapshot>('../../pipeline/sources/noteSnapshot')),
   captureNoteSnapshotFile: captureNoteSnapshotFileMock
 }))
 
@@ -166,11 +190,16 @@ vi.mock('../../pathStorage', async () => {
     // contract is unit-tested directly in pathStorage's own test; here we only
     // need handlers to route cleanup through it and still delete rows.
     deleteKnowledgeItemFilesBestEffort: deleteKnowledgeItemFilesBestEffortMock,
-    // Stub the on-disk source probes (used by classifyKnowledgeItemSource /
-    // canKnowledgeItemRebuildSource in the reindex source guard) so tests control
+    // Stub the on-disk source probes (used by classifyKnowledgeItemReacquireSource /
+    // canKnowledgeItemReacquireSource in the reindex source guard) so tests control
     // rebuildability without touching the real filesystem; default to 'readable' in beforeEach.
     probeKnowledgeFile: probeKnowledgeFileMock,
-    probeKnowledgeSourcePath: probeKnowledgeSourcePathMock
+    probeKnowledgeSourcePath: probeKnowledgeSourcePathMock,
+    // Reindex re-acquires a leaf's bytes through these before rebuilding; stub the writes so
+    // tests assert what would land in raw/ without touching the real filesystem.
+    copyFileIntoKnowledgeBaseAt: copyFileIntoKnowledgeBaseAtMock,
+    writeFileIntoKnowledgeBaseAt: writeFileIntoKnowledgeBaseAtMock,
+    prepareFileCopyIntoKnowledgeBaseAt: prepareFileCopyIntoKnowledgeBaseAtMock
   }
 })
 
@@ -192,11 +221,13 @@ vi.mock('../../pipeline/indexing/localEmbeddingTokenLimit', () => ({
   refineLocalEmbeddingChunks: refineLocalEmbeddingChunksMock
 }))
 
+export const { createCopySourcesJobHandler } = await import('../copySourcesJobHandler')
 export const { createDeleteSubtreeJobHandler } = await import('../deleteSubtreeJobHandler')
 export const { createCheckFileProcessingResultJobHandler } = await import('../checkFileProcessingResultJobHandler')
 export const { createIndexDocumentsJobHandler } = await import('../indexDocumentsJobHandler')
 export const { createPrepareRootJobHandler } = await import('../prepareRootJobHandler')
 export const { createReindexSubtreeJobHandler } = await import('../reindexSubtreeJobHandler')
+export const { FileProcessingWaitManager } = await import('../../ingestion/FileProcessingWaitManager')
 
 export const NOTE_ITEM_ID = '0198f3f2-7d1a-7abc-8def-123456789abc'
 export const FILE_ITEM_ID = '0198f3f2-7d1a-7abc-8def-123456789abd'
@@ -206,6 +237,7 @@ type KnowledgeJobSnapshotInput = Pick<JobSnapshot, 'type' | 'input'> & Partial<J
 
 export function createBase(overrides: Partial<KnowledgeBase> = {}): KnowledgeBase {
   return {
+    orderKey: 'a0',
     id: 'kb-1',
     name: 'KB',
     groupId: null,
@@ -292,7 +324,7 @@ export function createDirectoryItem(
     baseId: 'kb-1',
     groupId: null,
     type: 'directory',
-    data: { source: id },
+    data: { source: `/${id}` },
     status,
     error: null,
     createdAt: '2026-04-08T00:00:00.000Z',
@@ -328,6 +360,14 @@ export function createAbortedCtx<TInput>(input: TInput, jobId = 'job-1'): JobCon
   }
 }
 
+/** A stand-in for the temp-file copy `prepareFileCopyIntoKnowledgeBaseAt` hands back. */
+export function createPreparedCopy() {
+  return {
+    commit: vi.fn().mockResolvedValue({ mtime: 0, size: 0 }),
+    abort: vi.fn().mockResolvedValue(undefined)
+  }
+}
+
 export function createJobSnapshot(overrides: KnowledgeJobSnapshotInput): JobSnapshot {
   return {
     id: 'job-1',
@@ -345,6 +385,7 @@ export function createJobSnapshot(overrides: KnowledgeJobSnapshotInput): JobSnap
     error: null,
     parentId: null,
     cancelRequested: false,
+    cancelRequestedAt: null,
     metadata: {},
     timeoutMs: null,
     createdAt: '2026-04-08T00:00:00.000Z',
@@ -358,7 +399,6 @@ export const knowledgeLockManager = {
 }
 
 export const ingestionService: Mocked<KnowledgeItemScheduler> = {
-  scheduleFileProcessingCheck: vi.fn(),
   scheduleIndexing: vi.fn(),
   scheduleItem: scheduleItemMock
 }
@@ -381,6 +421,12 @@ beforeEach(() => {
   })
   captureUrlSnapshotFileMock.mockResolvedValue('example-page.md')
   captureNoteSnapshotFileMock.mockResolvedValue('note-snapshot.md')
+  copyFileIntoKnowledgeBaseAtMock.mockImplementation(
+    async (_baseId: string, _sourcePath: string, relativePath: PosixRelativeFilePath) => relativePath
+  )
+  writeFileIntoKnowledgeBaseAtMock.mockImplementation(
+    async (_baseId: string, relativePath: PosixRelativeFilePath) => relativePath
+  )
   knowledgeItemUpdateSnapshotRelativePathMock.mockImplementation(
     (id: string, type: 'url' | 'note', relativePath: PosixRelativeFilePath) =>
       type === 'url' ? createUrlItem(id, relativePath) : createNoteItem(id, null, 'processing', relativePath)
@@ -391,7 +437,10 @@ beforeEach(() => {
       metadata: { source: 'note-1' }
     }
   ])
-  prepareKnowledgeItemMock.mockResolvedValue([createNoteItem('leaf-1', 'dir-1')])
+  pinDirectoryPathPrefixMock.mockReturnValue('dir-1')
+  expandDirectoryOwnerToTreeMock.mockResolvedValue([])
+  createExpandedDirectoryChildrenMock.mockResolvedValue([createNoteItem('leaf-1', 'dir-1')])
+  prepareFileCopyIntoKnowledgeBaseAtMock.mockImplementation(async () => createPreparedCopy())
   const indexStore = {
     rebuildMaterial: rebuildMaterialMock,
     deleteMaterials: deleteMaterialsMock,
@@ -419,7 +468,6 @@ beforeEach(() => {
   probeKnowledgeFileMock.mockResolvedValue('readable')
   probeKnowledgeSourcePathMock.mockResolvedValue('readable')
   cancelMock.mockResolvedValue({ outcome: 'cancelled' })
-  ingestionService.scheduleFileProcessingCheck.mockResolvedValue(undefined)
   ingestionService.scheduleIndexing.mockResolvedValue(undefined)
   scheduleItemMock.mockResolvedValue({ id: 'scheduled-job' })
 })

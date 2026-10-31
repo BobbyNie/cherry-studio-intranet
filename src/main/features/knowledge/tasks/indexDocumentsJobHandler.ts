@@ -1,15 +1,14 @@
 import './jobTypes'
-
 import { application } from '@application'
 import { knowledgeBaseService } from '@data/services/KnowledgeBaseService'
 import { knowledgeItemService } from '@data/services/KnowledgeItemService'
 import { loggerService } from '@logger'
-import type { KeyedMutex } from '@main/core/concurrency/KeyedMutex'
 import type { JobContext, JobHandler } from '@main/core/job/types'
 import { isDataApiNotFoundError } from '@shared/data/api/errors'
 import { LOCAL_EMBEDDING_UNIQUE_MODEL_ID } from '@shared/data/presets/localEmbedding'
 import type { KnowledgeBase } from '@shared/data/types/knowledge'
 import { isCompletedVectorKnowledgeBase } from '@shared/data/types/knowledge'
+import type { KeyedMutex } from '@shared/utils/async'
 
 import type { IndexableKnowledgeItem } from '../items'
 import { isIndexableKnowledgeItem, toMaterialRelativePath } from '../items'
@@ -33,6 +32,9 @@ const logger = loggerService.withContext('Knowledge:IndexDocumentsJobHandler')
 // Chunks per embedMany call while rebuilding an item's material. Small enough to
 // surface incremental progress, large enough to not multiply request overhead.
 const EMBEDDING_PROGRESS_BATCH_SIZE = 10
+const EMPTY_INDEXABLE_TEXT_ERROR =
+  'No indexable text was extracted. Check the source, OCR, or document processing settings, then reindex.'
+
 /**
  * How long the final percentage lingers after the job exits. The list's item status
  * is polled, so deleting the key at completion time blanks the percentage while the
@@ -94,14 +96,15 @@ export function createIndexDocumentsJobHandler(
       const documents = await readItemDocuments(ctx, readableItem)
       const chunked = await chunkItemDocuments(base, documents, ctx.signal)
       if (chunked.chunks.length === 0) {
-        // Deliberate: the item still completes (an empty material is written) so the
-        // UI doesn't show a stuck/failed item, but leave a trace — an image-only PDF
-        // or failed extraction would otherwise look indexed while matching nothing.
-        logger.warn('Knowledge item produced no indexable text; it will complete with an empty index', {
+        // Completing here would make a scanned/image-only PDF look searchable while
+        // persisting an empty material. Reject before embedding or replacement so the
+        // normal settlement path exposes a failed, reindexable item with this reason.
+        logger.warn('Knowledge item produced no indexable text; failing indexing', {
           baseId: ctx.input.baseId,
           itemId: ctx.input.itemId,
           jobId: ctx.jobId
         })
+        throw new Error(EMPTY_INDEXABLE_TEXT_ERROR)
       }
 
       // Mark embedding separately so the UI reflects the current long-running phase.
@@ -266,7 +269,10 @@ async function ensureSnapshot(
       // Another job captured the snapshot (or the item changed) while we produced.
       return isIndexableKnowledgeItem(latest) ? latest : item
     }
-    const reservedPaths = collectKnowledgeReservedRelativePaths(knowledgeItemService.getItemsByBaseId(ctx.input.baseId))
+    // A deleting row's pending cleanup still unlinks its paths, so the snapshot must not claim them.
+    const reservedPaths = collectKnowledgeReservedRelativePaths(
+      knowledgeItemService.getItemsByBaseId(ctx.input.baseId, { includeDeleting: true })
+    )
     const relativePath = await spec.capture(snapshot, reservedPaths)
     const updated = knowledgeItemService.updateSnapshotRelativePath(ctx.input.itemId, spec.type, relativePath)
     return isIndexableKnowledgeItem(updated) ? updated : item

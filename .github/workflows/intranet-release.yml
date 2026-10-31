@@ -18,6 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v6
       - name: Resolve immutable release tag
@@ -26,6 +27,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./package.json').version")
           echo "tag=intranet-v${VERSION}-${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
   validate:
     needs: metadata
@@ -44,10 +46,9 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Release quality gate
         run: |
-          pnpm lint
+          pnpm check:all
+          pnpm db:migrations:check
           pnpm i18n:hardcoded:strict
-          pnpm docs:check
-          pnpm test
           git diff --exit-code
 
   build:
@@ -152,10 +153,12 @@ jobs:
           prerelease: false
           makeLatest: false
           body: |
-            Cherry Studio 2.0.9 企業內網版，獨立維護於 2.0 分支。
+            Cherry Studio ${{ needs.metadata.outputs.version }} 企業內網版，獨立維護於 2.0 分支。
 
             - macOS arm64 / x64：DMG、ZIP
             - Windows arm64 / x64：Setup、Portable
             - SHA256SUMS.txt 覆蓋全部 8 個安裝檔案。
             - 內網限制已寫入安裝包；首次啟動需配置模型服務及網路白名單。
-            - 此批產物未使用平台程式碼簽章，供內網驗收及後續企業簽章。
+            - CLI、git、npm、Python、Agent 子程序及任意 socket 必須另受企業出口防火牆管控；應用程式白名單不是作業系統網路沙箱。
+            - 選用模型、語音 runtime 及工具的必要資源須預置，或配置已核准的內部來源；不能依賴首次公網下載。
+            - 此批產物未使用平台程式碼簽章，且未完成各平台實機驗收；部署前需備份資料、完成企業驗收及後續簽章。

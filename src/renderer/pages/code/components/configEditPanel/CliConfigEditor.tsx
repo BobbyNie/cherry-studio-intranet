@@ -1,13 +1,14 @@
-import { Button, CodeEditor, Tabs, TabsContent, TabsList, TabsTrigger, Tooltip } from '@cherrystudio/ui'
-import { usePreference } from '@data/hooks/usePreference'
-import { useCodeStyle } from '@renderer/hooks/useCodeStyle'
-import { type CliConfigFileDraft, formatCliConfigDraftFile } from '@renderer/pages/code/cliConfig'
-import { toast } from '@renderer/services/toast'
-import { cn } from '@renderer/utils/style'
 import { Wand2 } from 'lucide-react'
 import type { FC } from 'react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+
+import { Button, Tabs, TabsContent, TabsList, TabsTrigger, Tooltip } from '@cherrystudio/ui'
+import { usePreference } from '@data/hooks/usePreference'
+import { LazyCodeEditor } from '@renderer/components/LazyCodeEditor'
+import { type CliConfigFileDraft, formatCliConfigDraftFile } from '@renderer/pages/code/cliConfig'
+import { toast } from '@renderer/services/toast'
+import { cn } from '@renderer/utils/style'
 
 interface CliConfigEditorProps {
   files: CliConfigFileDraft[]
@@ -18,7 +19,6 @@ interface CliConfigEditorProps {
 export const CliConfigEditor: FC<CliConfigEditorProps> = ({ files, error, onChange }) => {
   const { t } = useTranslation()
   const [fontSize] = usePreference('chat.message.font_size')
-  const { activeCmTheme } = useCodeStyle()
   const [requestedTarget, setRequestedTarget] = useState<string>(files[0]?.target ?? '')
   const activeTarget = files.some((file) => file.target === requestedTarget)
     ? requestedTarget
@@ -49,7 +49,7 @@ export const CliConfigEditor: FC<CliConfigEditorProps> = ({ files, error, onChan
     <div className="space-y-2">
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-baseline gap-2">
-          <span className="shrink-0 font-normal text-foreground text-xs">{t('code.cli_config.title')}</span>
+          <span className="shrink-0 text-xs font-normal text-foreground">{t('code.cli_config.title')}</span>
           <span className="min-w-0 truncate text-[10px] text-foreground-tertiary">{activeFile?.path}</span>
         </div>
         <Tooltip content={t('code.format_json')}>
@@ -77,16 +77,16 @@ export const CliConfigEditor: FC<CliConfigEditorProps> = ({ files, error, onChan
           </TabsList>
           {activeFile && (
             <TabsContent key={activeFile.target} value={activeFile.target} className="mt-2">
-              <EditorBody file={activeFile} fontSize={fontSize} theme={activeCmTheme} onChange={updateFile} />
+              <EditorBody file={activeFile} fontSize={fontSize} onChange={updateFile} />
             </TabsContent>
           )}
         </Tabs>
       ) : (
-        activeFile && <EditorBody file={activeFile} fontSize={fontSize} theme={activeCmTheme} onChange={updateFile} />
+        activeFile && <EditorBody file={activeFile} fontSize={fontSize} onChange={updateFile} />
       )}
 
       {error && (
-        <div className="rounded-md border border-error-border bg-error-subtle px-2 py-1.5 text-error-subtle-foreground text-xs">
+        <div className="rounded-md border border-error-border bg-error-subtle px-2 py-1.5 text-xs text-error-subtle-foreground">
           {error}
         </div>
       )}
@@ -97,12 +97,10 @@ export const CliConfigEditor: FC<CliConfigEditorProps> = ({ files, error, onChan
 const EditorBody: FC<{
   file: CliConfigFileDraft
   fontSize: number
-  theme: React.ComponentProps<typeof CodeEditor>['theme']
   onChange: (target: string, content: string) => void
-}> = ({ file, fontSize, theme, onChange }) => (
+}> = ({ file, fontSize, onChange }) => (
   <div className={cn('overflow-hidden rounded-lg border border-border-subtle bg-background')}>
-    <CodeEditor
-      theme={theme}
+    <LazyCodeEditor
       fontSize={fontSize - 1}
       value={file.content}
       language={file.language === 'dotenv' ? 'dotenv' : file.language}

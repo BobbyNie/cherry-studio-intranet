@@ -1,10 +1,11 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
 import type { ComposerSurfaceProps } from '@renderer/components/composer/ComposerSurface'
 import { FILE_TYPE } from '@renderer/types/file'
 import type { ComposerAttachment } from '@renderer/utils/message/composerAttachment'
 import type { FileEntry } from '@shared/data/types/file'
 import type { AbsoluteFilePath } from '@shared/types/file'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { PaintingData } from '../../model/types/paintingData'
 
@@ -78,6 +79,8 @@ vi.mock('@renderer/components/composer/tools/registry', () => ({
 }))
 
 vi.mock('@renderer/components/composer/variants/shared/ComposerControlScaffolding', () => ({
+  COMPOSER_ICON_ONLY_LABEL_CLASS: 'sr-only',
+  COMPOSER_ICON_ONLY_SELECTOR_BUTTON_CLASS: 'w-8 justify-center px-0',
   COMPOSER_SELECTOR_BUTTON_CLASS: '',
   ComposerToolbarControls: ({
     renderContextControls,
@@ -133,16 +136,15 @@ vi.mock('../PaintingSettings', () => ({
 // Imported after mocks are registered.
 const { default: PaintingComposer } = await import('../PaintingComposer')
 
-const makePainting = (overrides: Partial<PaintingData> = {}): PaintingData =>
-  ({
-    id: 'p1',
-    providerId: 'openai',
-    model: 'gpt-image-1',
-    mode: 'generate',
-    prompt: '',
-    files: [],
-    ...overrides
-  }) as PaintingData
+const makePainting = (overrides: Partial<PaintingData> = {}): PaintingData => ({
+  id: 'p1',
+  providerId: 'openai',
+  model: 'gpt-image-1',
+  mode: 'generate',
+  prompt: '',
+  files: [],
+  ...overrides
+})
 
 const renderComposer = (props: Partial<React.ComponentProps<typeof PaintingComposer>> = {}) => {
   const onPromptChange = vi.fn()
@@ -163,10 +165,7 @@ const renderComposer = (props: Partial<React.ComponentProps<typeof PaintingCompo
   return {
     onPromptChange,
     onGenerate,
-    rerenderPainting: (painting: PaintingData) =>
-      view.rerender(
-        <PaintingComposer {...(handlers as React.ComponentProps<typeof PaintingComposer>)} painting={painting} />
-      )
+    rerenderPainting: (painting: PaintingData) => view.rerender(<PaintingComposer {...handlers} painting={painting} />)
   }
 }
 
@@ -182,6 +181,28 @@ const imageAttachment = (id: string): ComposerAttachment => ({
 
 /** Edit-only: an `edit` mode and no `generate` mode ⇒ an image is mandatory. */
 const editOnlySupport = { modes: { edit: { supports: {} } } }
+
+describe('PaintingComposer params entry point', () => {
+  beforeEach(() => {
+    mockUseImageGenerationSupport.mockReset()
+    // A model with no registry parameter fields: the popover would hold only the timeout.
+    mockUseImageGenerationSupport.mockReturnValue(undefined)
+  })
+
+  it('stays reachable for a fieldless model whose transport applies the timeout', () => {
+    renderComposer({
+      painting: makePainting({ providerId: 'modelscope', model: 'AI-ModelScope/stable-diffusion-xl-base-1.0' })
+    })
+
+    expect(screen.getByLabelText('common.settings')).toBeInTheDocument()
+  })
+
+  it('stays hidden for a fieldless model whose transport ignores the timeout', () => {
+    renderComposer({ painting: makePainting({ providerId: 'dmxapi', model: 'doubao-seedream-5.0-lite' }) })
+
+    expect(screen.queryByLabelText('common.settings')).not.toBeInTheDocument()
+  })
+})
 
 describe('PaintingComposer', () => {
   beforeEach(() => {
@@ -209,6 +230,10 @@ describe('PaintingComposer', () => {
     expect(captured.surfaceProps?.topContent).toBeUndefined()
     expect(captured.surfaceProps?.leadingContent).toBeUndefined()
     expect(captured.surfaceProps?.managedTokenKinds).toEqual(['file'])
+    expect(captured.surfaceProps?.voiceTarget).toEqual({
+      targetId: 'composer:painting:p1',
+      sourceEntityId: 'p1'
+    })
   })
 
   it('gates send and shows a reason for edit-only models missing an image', () => {
@@ -380,6 +405,13 @@ describe('PaintingComposer', () => {
     expect(paramsButton()).toHaveTextContent('800×600')
   })
 
+  it('does not preview invalid custom dimensions', () => {
+    renderComposer({
+      painting: makePainting({ params: { size: 'custom', customSize_width: 0, customSize_height: 600 } })
+    })
+    expect(paramsButton()).not.toHaveTextContent('0×600')
+  })
+
   it('previews count, quality and background alongside size', () => {
     renderComposer({ painting: makePainting({ params: { numImages: 6, quality: 'low', background: 'auto' } }) })
     const button = paramsButton()
@@ -390,9 +422,119 @@ describe('PaintingComposer', () => {
     expect(button).toHaveTextContent('paintings.background_options.auto')
   })
 
+  it('previews the typed slider fallback for a malformed stored value', () => {
+    renderComposer({ painting: makePainting({ params: { numImages: true } }) })
+    const summaryParts = paramsButton().textContent?.split(' · ') ?? []
+    expect(summaryParts).toContain('1')
+    expect(summaryParts).not.toContain('true')
+  })
+
+  it('uses typed catalog fallbacks for wrong-typed option and integer values', () => {
+    renderComposer({ painting: makePainting({ params: { size: true, numImages: '2.5' } }) })
+    const summaryParts = paramsButton().textContent?.split(' · ') ?? []
+
+    expect(summaryParts).toContain('1024×1024')
+    expect(summaryParts).toContain('1')
+    expect(summaryParts).not.toContain('true')
+    expect(summaryParts).not.toContain('2.5')
+  })
+
   it('folds the summary into the params button accessible name', () => {
     renderComposer({ painting: makePainting({ params: { size: '1536x1024' } }) })
     // Summary (incl. registry defaults) is appended after the settings label.
     expect(paramsButton()).toHaveAccessibleName(/^common\.settings: .*1536×1024/)
   })
+})
+
+// The manager owns resource IO; these cases isolate the composer's insertion and draft boundaries.
+vi.mock('../PaintingPromptPresetsDialog', () => ({
+  PaintingPromptPresetsDialog: ({
+    open,
+    onApply,
+    onOpenChange
+  }: {
+    open: boolean
+    onApply: (content: string) => void
+    onOpenChange: (open: boolean) => void
+  }) =>
+    open ? (
+      <div role="dialog" aria-label="presets">
+        <button
+          type="button"
+          onClick={() => {
+            onApply('X')
+            onOpenChange(false)
+          }}>
+          Apply preset
+        </button>
+      </div>
+    ) : null
+}))
+
+describe('PaintingComposer prompt presets', () => {
+  it('keeps a labelled dialog entry available without a resolved model or parameter fields', () => {
+    mockUseImageGenerationSupport.mockReturnValue(undefined)
+    renderComposer({ painting: makePainting({ providerId: '', model: '' }) })
+    const entry = screen.getByRole('button', { name: 'settings.prompts.title' })
+    expect(entry).toBeEnabled()
+    expect(entry).toHaveTextContent('settings.prompts.title')
+    expect(entry).toHaveAttribute('aria-haspopup', 'dialog')
+    expect(entry).toHaveAttribute('aria-expanded', 'false')
+  })
+
+  it('appends to the latest cold draft, closes the manager, and never generates', () => {
+    const { onPromptChange, onGenerate, rerenderPainting } = renderComposer({
+      painting: makePainting({ prompt: 'old' })
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'settings.prompts.title' }))
+    expect(screen.getByRole('dialog', { name: 'presets' })).toBeVisible()
+    rerenderPainting(makePainting({ prompt: 'AB' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Apply preset' }))
+    expect(onPromptChange).toHaveBeenCalledWith('ABX')
+    expect(onGenerate).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog', { name: 'presets' })).not.toBeInTheDocument()
+  })
+
+  it('preserves attached files and model selection when applying a preset', () => {
+    const files = [imageAttachment('preset-image')]
+    composerState.files = files
+    const onModelSelect = vi.fn()
+    const onConfigChange = vi.fn()
+    const { onPromptChange } = renderComposer({
+      painting: makePainting({ prompt: 'AB' }),
+      onModelSelect,
+      onConfigChange
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'settings.prompts.title' }))
+    const setFiles = captured.surfaceProps?.setFiles
+    fireEvent.click(screen.getByRole('button', { name: 'Apply preset' }))
+    expect(onPromptChange).toHaveBeenCalledWith('ABX')
+    expect(composerState.files).toBe(files)
+    expect(captured.surfaceProps?.filesCount).toBe(1)
+    expect(setFiles).not.toHaveBeenCalled()
+    expect(onModelSelect).not.toHaveBeenCalled()
+    expect(onConfigChange).not.toHaveBeenCalled()
+  })
+})
+
+it('uses the adapter that mounts while the preset manager is already open', () => {
+  composerState.files = []
+  const { onPromptChange, onGenerate } = renderComposer({ painting: makePainting({ prompt: 'AB' }) })
+  fireEvent.click(screen.getByRole('button', { name: 'settings.prompts.title' }))
+  const adapter = {
+    getText: () => 'AB',
+    insertText: vi.fn(),
+    replaceRange: vi.fn(),
+    deleteTriggerRange: vi.fn(),
+    focus: vi.fn()
+  }
+  // The runtime replaces the toolbar subtree; the manager must survive and use its new adapter.
+  render(captured.surfaceProps?.renderLeftControls?.(adapter, { available: false, open: () => undefined }))
+  expect(screen.getByRole('dialog', { name: 'presets' })).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Apply preset' }))
+  expect(adapter.insertText).toHaveBeenCalledWith('X')
+  expect(adapter.focus).toHaveBeenCalled()
+  expect(adapter.replaceRange).not.toHaveBeenCalled()
+  expect(onPromptChange).not.toHaveBeenCalled()
+  expect(onGenerate).not.toHaveBeenCalled()
 })

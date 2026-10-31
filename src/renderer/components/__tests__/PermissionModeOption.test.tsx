@@ -1,16 +1,19 @@
-import { Form, FormField, FormItem } from '@cherrystudio/ui'
-import type { PermissionMode } from '@renderer/types/agent'
 import { fireEvent, render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import type { TFunction } from 'i18next'
 import { useForm } from 'react-hook-form'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
+
+import { Form, FormField, FormItem } from '@cherrystudio/ui'
+import type { PermissionMode } from '@renderer/types/agent'
 
 import * as PermissionModeComponents from '../PermissionModeOption'
 import { QuickPanelRow } from '../QuickPanel/list'
 
 vi.mock('@cherrystudio/ui', () => vi.importActual('@cherrystudio/ui'))
 
-const { PermissionModeOptionLabel, PermissionModeSelect, PermissionModeWarning } = PermissionModeComponents
+const { PermissionModeIcon, PermissionModeOptionLabel, PermissionModeSelect, PermissionModeWarning } =
+  PermissionModeComponents
 
 // The component only ever calls t(key, fallback); rendering the fallback keeps these
 // assertions about layout rather than about the locale files.
@@ -39,7 +42,7 @@ beforeAll(() => {
     observe() {}
     unobserve() {}
     disconnect() {}
-  } as unknown as typeof ResizeObserver
+  }
 
   if (!HTMLElement.prototype.hasPointerCapture) HTMLElement.prototype.hasPointerCapture = () => false
   if (!HTMLElement.prototype.releasePointerCapture) HTMLElement.prototype.releasePointerCapture = () => {}
@@ -84,6 +87,21 @@ function renderOpenPermissionSelect() {
   fireEvent.pointerDown(trigger)
   fireEvent.click(trigger)
 }
+
+describe('PermissionModeIcon', () => {
+  it('marks only Full Access as a custom destructive toolbar icon', () => {
+    const { container, rerender } = render(<PermissionModeIcon mode="default" />)
+    const defaultIcon = container.querySelector('svg')
+
+    expect(defaultIcon).toHaveClass('text-muted-foreground')
+    expect(defaultIcon).not.toHaveClass('lucide-custom')
+
+    rerender(<PermissionModeIcon mode="bypassPermissions" />)
+    const fullAccessIcon = container.querySelector('svg')
+
+    expect(fullAccessIcon).toHaveClass('text-destructive', 'lucide-custom')
+  })
+})
 
 describe('PermissionModeOptionLabel', () => {
   it('keeps permanent copy to the title and optional description', () => {
@@ -162,21 +180,21 @@ describe('PermissionModeWarning', () => {
     expect(screen.getByRole('button', { name: /Needs a model that supports it\./ })).toBeInTheDocument()
   })
 
-  it('anchors the active QuickPanel warning Tooltip to its icon', async () => {
-    render(
-      <QuickPanelRow
-        active
-        item={{
-          id: 'permission-mode-auto',
-          label: 'Approve for Me',
-          description: 'Runs without routine prompts.',
-          icon: '!',
-          tooltip: 'Needs a model that supports it.',
-          tooltipAnchor: <PermissionModeWarning card={withWarning} showTooltip={false} t={t} />
-        }}
-        onSelect={vi.fn()}
-      />
-    )
+  it('anchors the keyboard-active QuickPanel warning Tooltip to its icon', async () => {
+    const item = {
+      id: 'permission-mode-auto',
+      label: 'Approve for Me',
+      description: 'Runs without routine prompts.',
+      icon: '!',
+      tooltip: 'Needs a model that supports it.',
+      tooltipAnchor: <PermissionModeWarning card={withWarning} showTooltip={false} t={t} />
+    }
+    const { rerender } = render(<QuickPanelRow active item={item} onSelect={vi.fn()} />)
+
+    // Programmatic focus (e.g. the panel opens on the current value) does not surface the tooltip.
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+
+    rerender(<QuickPanelRow active keyboardActive item={item} onSelect={vi.fn()} />)
 
     const tooltip = await screen.findByRole('tooltip')
     const icon = screen.getByLabelText('Needs a model that supports it.')
@@ -223,5 +241,119 @@ describe('PermissionModeSelect', () => {
 
     fireEvent.change(nativeSelect as HTMLSelectElement, { target: { value: 'auto' } })
     expect(onValueChange).toHaveBeenCalledWith('auto')
+  })
+})
+
+const fullAccessCard = {
+  mode: 'bypassPermissions' as const,
+  titleKey: 'title.key',
+  titleFallback: 'Full Access',
+  descriptionKey: 'description.key',
+  descriptionFallback: 'Skips permission checks.',
+  warningKey: 'warning.key',
+  warningFallback: 'Use with caution.',
+  dangerous: true
+}
+
+function FullAccessSelectHarness({ onValueChange }: { onValueChange: (value: PermissionMode) => void }) {
+  const form = useForm<{ permissionMode: PermissionMode }>({ defaultValues: { permissionMode: 'default' } })
+
+  return (
+    <Form {...form}>
+      <form>
+        <FormField
+          control={form.control}
+          name="permissionMode"
+          render={({ field }) => (
+            <FormItem>
+              <PermissionModeSelect
+                cards={[withoutWarning, withWarning, fullAccessCard]}
+                value={field.value}
+                onValueChange={(value) => {
+                  field.onChange(value)
+                  onValueChange(value)
+                }}
+                portalContainer={document.body}
+                ariaLabel="Permission mode"
+                scopeName="Support Bot"
+                t={t}
+              />
+            </FormItem>
+          )}
+        />
+      </form>
+    </Form>
+  )
+}
+
+async function selectFullAccess(onValueChange: (value: PermissionMode) => void) {
+  const user = userEvent.setup()
+  render(<FullAccessSelectHarness onValueChange={onValueChange} />)
+
+  // Radix options do not select via pointer events in jsdom; drive the hidden
+  // native select the way the existing value-change test does.
+  const nativeSelect = document.querySelector('select')
+  expect(nativeSelect).not.toBeNull()
+  fireEvent.change(nativeSelect as HTMLSelectElement, { target: { value: 'bypassPermissions' } })
+  return user
+}
+
+describe('PermissionModeSelect Full Access confirmation', () => {
+  it('opens a scope confirmation instead of persisting Full Access silently', async () => {
+    const onValueChange = vi.fn()
+    await selectFullAccess(onValueChange)
+
+    expect(onValueChange).not.toHaveBeenCalled()
+    expect(await screen.findByRole('dialog', { name: 'Enable Full Access?' })).toBeInTheDocument()
+    expect(screen.getByText(/every folder and resource in the selected scope/)).toBeInTheDocument()
+    expect(screen.getByText('Support Bot')).toBeInTheDocument()
+    expect(screen.getByText(/safety blocks still apply/)).toBeInTheDocument()
+  })
+
+  it('applies Full Access only after the user confirms', async () => {
+    const onValueChange = vi.fn()
+    const user = await selectFullAccess(onValueChange)
+
+    await user.click(screen.getByRole('button', { name: 'Enable Full Access' }))
+
+    expect(onValueChange).toHaveBeenCalledTimes(1)
+    expect(onValueChange).toHaveBeenCalledWith('bypassPermissions')
+  })
+
+  it('keeps the previous mode when the user cancels', async () => {
+    const onValueChange = vi.fn()
+    const user = await selectFullAccess(onValueChange)
+
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    expect(onValueChange).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'Permission mode' })).toHaveTextContent('Ask Before Acting')
+  })
+
+  it('applies other modes immediately without a confirmation', async () => {
+    const onValueChange = vi.fn()
+    render(<FullAccessSelectHarness onValueChange={onValueChange} />)
+
+    const nativeSelect = document.querySelector('select')
+    expect(nativeSelect).not.toBeNull()
+    fireEvent.change(nativeSelect as HTMLSelectElement, { target: { value: 'auto' } })
+
+    expect(onValueChange).toHaveBeenCalledWith('auto')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('drops a pending Full Access confirmation when another mode is chosen', async () => {
+    const onValueChange = vi.fn()
+    await selectFullAccess(onValueChange)
+    expect(await screen.findByRole('dialog', { name: 'Enable Full Access?' })).toBeInTheDocument()
+
+    const nativeSelect = document.querySelector('select')
+    expect(nativeSelect).not.toBeNull()
+    fireEvent.change(nativeSelect as HTMLSelectElement, { target: { value: 'auto' } })
+
+    expect(onValueChange).toHaveBeenCalledTimes(1)
+    expect(onValueChange).toHaveBeenCalledWith('auto')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 })

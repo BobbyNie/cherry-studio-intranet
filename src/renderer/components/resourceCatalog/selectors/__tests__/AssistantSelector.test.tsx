@@ -1,28 +1,39 @@
-import type * as CherryStudioUi from '@cherrystudio/ui'
-import { DIALOG_UNMOUNT_DELAY_MS } from '@cherrystudio/ui/utils'
-import type * as ModelSelectorModule from '@renderer/components/ModelSelector'
-import type * as UseModelModule from '@renderer/hooks/useModel'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
 import type * as ReactI18next from 'react-i18next'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type * as CherryStudioUi from '@cherrystudio/ui'
+import { DIALOG_UNMOUNT_DELAY_MS } from '@cherrystudio/ui/utils'
+import type * as ModelSelectorModule from '@renderer/components/ModelSelector'
+import type * as CodeStyleModule from '@renderer/hooks/useCodeStyle'
+import type * as UseModelModule from '@renderer/hooks/useModel'
+
 const {
+  assistantGroupReadMock,
+  assistantPinReadMock,
+  assistantReadMock,
   createAssistantMock,
   refetchAssistantsMock,
   refetchPinsMock,
   togglePinMock,
   updateAssistantMock,
   useMutationMock,
+  useGroupsMock,
   usePinsMock,
   useQueryMock
 } = vi.hoisted(() => ({
+  assistantGroupReadMock: vi.fn(),
+  assistantPinReadMock: vi.fn(),
+  assistantReadMock: vi.fn(),
   createAssistantMock: vi.fn(),
   refetchAssistantsMock: vi.fn(),
   refetchPinsMock: vi.fn(),
   togglePinMock: vi.fn(),
   updateAssistantMock: vi.fn(),
   useMutationMock: vi.fn(),
+  useGroupsMock: vi.fn(),
   usePinsMock: vi.fn(),
   useQueryMock: vi.fn()
 }))
@@ -39,6 +50,18 @@ const MODEL = vi.hoisted(
       isHidden: false
     }) as const
 )
+
+// Selector tests exercise creation and refresh; editor sessions are covered separately.
+vi.mock('@renderer/components/LazyCodeEditor', () => ({
+  LazyCodeEditor: ({ value, onChange, placeholder, editable }: CherryStudioUi.CodeEditorProps) => (
+    <textarea
+      value={value}
+      onChange={(event) => onChange?.(event.currentTarget.value)}
+      placeholder={typeof placeholder === 'string' ? placeholder : undefined}
+      readOnly={editable === false}
+    />
+  )
+}))
 
 vi.mock('@renderer/components/ModelSelector', async (importOriginal) => ({
   ...(await importOriginal<typeof ModelSelectorModule>()),
@@ -67,55 +90,32 @@ vi.mock('@renderer/components/resourceCatalog/dialogs/components/PromptBindingTa
   PromptBindingTab: () => <div data-testid="prompt-binding-tab" />
 }))
 
-vi.mock('@renderer/data/hooks/useDataApi', () => ({
-  useInfiniteFlatItems: (pages: Array<{ items: unknown[] }> = []) => pages.flatMap((page) => page.items),
-  useInfiniteQuery: () => ({
-    pages: [{ items: [], total: 0 }],
-    isLoading: false,
-    isRefreshing: false,
-    error: undefined,
-    hasNext: false,
-    loadNext: vi.fn(),
-    refresh: vi.fn()
-  }),
-  useMutation: useMutationMock,
-  useQuery: useQueryMock
-}))
+vi.mock('@renderer/data/hooks/useDataApi', async () => {
+  const { MockUseDataApi } = await import('@test-mocks/renderer/useDataApi')
+
+  return {
+    ...MockUseDataApi,
+    useInfiniteFlatItems: (pages: Array<{ items: unknown[] }> = []) => pages.flatMap((page) => page.items),
+    useInfiniteQuery: () => ({
+      pages: [{ items: [], total: 0 }],
+      isLoading: false,
+      isRefreshing: false,
+      error: undefined,
+      hasNext: false,
+      loadNext: vi.fn(),
+      refresh: vi.fn()
+    }),
+    useMutation: useMutationMock,
+    useQuery: useQueryMock
+  }
+})
 
 vi.mock('@renderer/hooks/usePins', () => ({
   usePins: usePinsMock
 }))
 
 vi.mock('@renderer/hooks/useGroups', () => ({
-  useGroups: () => ({
-    groups: [
-      {
-        id: '33333333-3333-4333-8333-333333333333',
-        entityType: 'assistant',
-        name: 'work',
-        orderKey: 'a0',
-        createdAt: '2024-01-01T00:00:00.000Z',
-        updatedAt: '2024-01-01T00:00:00.000Z'
-      },
-      {
-        id: '44444444-4444-4444-8444-444444444444',
-        entityType: 'assistant',
-        name: 'personal',
-        orderKey: 'a1',
-        createdAt: '2024-01-01T00:00:00.000Z',
-        updatedAt: '2024-01-01T00:00:00.000Z'
-      },
-      {
-        id: '55555555-5555-4555-8555-555555555555',
-        entityType: 'assistant',
-        name: 'empty',
-        orderKey: 'a2',
-        createdAt: '2024-01-01T00:00:00.000Z',
-        updatedAt: '2024-01-01T00:00:00.000Z'
-      }
-    ],
-    isLoading: false
-  }),
+  useGroups: useGroupsMock,
   useGroupMutations: () => ({
     createGroup: vi.fn()
   })
@@ -130,8 +130,10 @@ vi.mock('@renderer/hooks/tab', () => ({
   useTabs: () => ({ openTab: vi.fn() })
 }))
 
-vi.mock('@renderer/hooks/useCodeStyle', () => ({
-  useCodeStyle: () => ({ activeCmTheme: 'light' })
+vi.mock('@renderer/hooks/useCodeStyle', async (importOriginal) => ({
+  ...(await importOriginal<typeof CodeStyleModule>()),
+  useCodeStyle: () => ({ activeCmTheme: 'light' }),
+  useCmTheme: () => 'light'
 }))
 
 vi.mock('react-i18next', async (importOriginal) => {
@@ -275,7 +277,7 @@ beforeAll(() => {
     observe() {}
     unobserve() {}
     disconnect() {}
-  } as any
+  }
   if (!HTMLElement.prototype.hasPointerCapture) {
     HTMLElement.prototype.hasPointerCapture = () => false
   }
@@ -289,8 +291,10 @@ beforeAll(() => {
 })
 
 beforeEach(() => {
-  useQueryMock.mockImplementation((path: string) => {
-    const data = path === '/assistants/:id' ? ASSISTANTS_RESPONSE.items[0] : ASSISTANTS_RESPONSE
+  useQueryMock.mockImplementation((path: string, options?: { enabled?: boolean }) => {
+    const enabled = path !== '/assistants' || options?.enabled !== false
+    if (path === '/assistants' && enabled) assistantReadMock()
+    const data = enabled ? (path === '/assistants/:id' ? ASSISTANTS_RESPONSE.items[0] : ASSISTANTS_RESPONSE) : undefined
     return {
       data,
       isLoading: false,
@@ -325,14 +329,52 @@ beforeEach(() => {
     ...ASSISTANTS_RESPONSE.items[0],
     name: 'Renamed Assistant'
   })
-  usePinsMock.mockReturnValue({
-    isLoading: false,
-    isRefreshing: false,
-    isMutating: false,
-    error: undefined,
-    pinnedIds: [],
-    refetch: refetchPinsMock,
-    togglePin: togglePinMock
+  useGroupsMock.mockImplementation((_entityType: string, options?: { enabled?: boolean }) => {
+    const enabled = options?.enabled !== false
+    if (enabled) assistantGroupReadMock()
+    return {
+      groups: enabled
+        ? [
+            {
+              id: '33333333-3333-4333-8333-333333333333',
+              entityType: 'assistant',
+              name: 'work',
+              orderKey: 'a0',
+              createdAt: '2024-01-01T00:00:00.000Z',
+              updatedAt: '2024-01-01T00:00:00.000Z'
+            },
+            {
+              id: '44444444-4444-4444-8444-444444444444',
+              entityType: 'assistant',
+              name: 'personal',
+              orderKey: 'a1',
+              createdAt: '2024-01-01T00:00:00.000Z',
+              updatedAt: '2024-01-01T00:00:00.000Z'
+            },
+            {
+              id: '55555555-5555-4555-8555-555555555555',
+              entityType: 'assistant',
+              name: 'empty',
+              orderKey: 'a2',
+              createdAt: '2024-01-01T00:00:00.000Z',
+              updatedAt: '2024-01-01T00:00:00.000Z'
+            }
+          ]
+        : [],
+      isLoading: false
+    }
+  })
+  usePinsMock.mockImplementation((_entityType: string, options?: { enabled?: boolean }) => {
+    if (options?.enabled !== false) assistantPinReadMock()
+    return {
+      isLoading: false,
+      isRefreshing: false,
+      isMutating: false,
+      error: undefined,
+      pinnedIds: [],
+      refetch: refetchPinsMock,
+      togglePin: togglePinMock
+    }
   })
 })
 
@@ -359,6 +401,21 @@ async function openCreateDialog() {
 }
 
 describe('AssistantSelector', () => {
+  it('defers selector reads until the popover opens', () => {
+    renderSelector()
+
+    expect(assistantReadMock).not.toHaveBeenCalled()
+    expect(assistantGroupReadMock).not.toHaveBeenCalled()
+    expect(assistantPinReadMock).not.toHaveBeenCalled()
+
+    openPopover()
+
+    expect(assistantReadMock).toHaveBeenCalled()
+    expect(assistantGroupReadMock).toHaveBeenCalled()
+    expect(assistantPinReadMock).toHaveBeenCalled()
+    expect(screen.getByRole('option', { name: /Alpha Assistant/ })).toBeInTheDocument()
+  })
+
   it('renders rows in DataApi order and shows group filters without sort controls', () => {
     renderSelector()
     openPopover()
@@ -436,6 +493,7 @@ describe('AssistantSelector', () => {
   })
 
   it('creates an assistant, refreshes, reopens the selector, and does not auto-select by default', async () => {
+    const user = userEvent.setup()
     const onChange = vi.fn()
     render(
       <AssistantSelector trigger={<button type="button">Open</button>} multi={false} value={null} onChange={onChange} />
@@ -447,9 +505,9 @@ describe('AssistantSelector', () => {
     fireEvent.change(screen.getByPlaceholderText('Describe this resource'), {
       target: { value: 'Created from selector' }
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await user.click(screen.getByRole('button', { name: 'Create' }))
 
     await waitFor(() =>
       expect(createAssistantMock).toHaveBeenCalledWith({
@@ -469,6 +527,7 @@ describe('AssistantSelector', () => {
   })
 
   it('auto-selects the created assistant when enabled', async () => {
+    const user = userEvent.setup()
     const onChange = vi.fn()
     render(
       <AssistantSelector
@@ -483,9 +542,9 @@ describe('AssistantSelector', () => {
 
     fireEvent.change(screen.getByPlaceholderText('Name this resource'), { target: { value: 'Created Assistant' } })
     fireEvent.click(screen.getByRole('button', { name: 'Pick model' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await user.click(screen.getByRole('button', { name: 'Create' }))
 
     await waitFor(() => expect(refetchAssistantsMock).toHaveBeenCalledTimes(1))
     expect(onChange).toHaveBeenCalledWith('created-assistant')
@@ -554,15 +613,16 @@ describe('AssistantSelector', () => {
   })
 
   it('notifies when created assistant cannot be refreshed into the selector', async () => {
+    const user = userEvent.setup()
     refetchAssistantsMock.mockRejectedValueOnce(new Error('Refresh failed'))
     renderSelector()
     await openCreateDialog()
 
     fireEvent.change(screen.getByPlaceholderText('Name this resource'), { target: { value: 'Created Assistant' } })
     fireEvent.click(screen.getByRole('button', { name: 'Pick model' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await user.click(screen.getByRole('button', { name: 'Create' }))
 
     await waitFor(() => expect(refetchAssistantsMock).toHaveBeenCalledTimes(1))
 

@@ -10,12 +10,13 @@
  * Rule: Do NOT import `fractional-indexing` outside this file.
  */
 
-import { loggerService } from '@logger'
-import { DataApiErrorFactory } from '@shared/data/api/errors'
-import type { OrderRequest } from '@shared/data/api/schemas/_endpointHelpers'
 import { and, type AnyColumn, asc, desc, eq, getTableName, gt, inArray, lt, ne, type SQL } from 'drizzle-orm'
 import type { AnySQLiteColumn, SQLiteTable } from 'drizzle-orm/sqlite-core'
 import { generateKeyBetween, generateNKeysBetween } from 'fractional-indexing'
+
+import { loggerService } from '@logger'
+import { DataApiErrorFactory } from '@shared/data/api/errors'
+import type { OrderRequest } from '@shared/data/api/schemas/_endpointHelpers'
 
 const logger = loggerService.withContext('orderKey')
 
@@ -32,7 +33,6 @@ const logger = loggerService.withContext('orderKey')
  * Drizzle's `BetterSQLite3Database<TSchema>` generic parameter would otherwise force
  * call-site casts with no safety benefit.
  */
-// biome-ignore lint: intentionally loose — see JSDoc above.
 type TxLike = any
 
 /**
@@ -421,7 +421,12 @@ function selectBoundaryKey(tx: TxLike, table: TableWithOrderKey, which: 'first' 
   return first?.orderKey ?? null
 }
 
-// The library has no public validator; use its generator as the key syntax authority.
+/**
+ * Probe whether `fractional-indexing` accepts `key` as a generator anchor.
+ * The library's `validateOrderKey` is not exported, so validity is probed by
+ * running a throwaway generation against the key — the generator itself stays
+ * the single source of truth for key syntax.
+ */
 function isValidOrderKey(key: string): boolean {
   try {
     generateKeyBetween(key, null)
@@ -431,6 +436,10 @@ function isValidOrderKey(key: string): boolean {
   }
 }
 
+/**
+ * Walk from the scope extremum towards the interior and collect the run of
+ * distinct invalid order keys up to the first generator-valid one.
+ */
 function collectInvalidBoundaryKeys(
   tx: TxLike,
   table: TableWithOrderKey,
@@ -447,7 +456,22 @@ function collectInvalidBoundaryKeys(
   return { invalidKeys, nearestValid: cursor }
 }
 
-// Repair legacy invalid boundaries so registry inserts survive without reordering existing rows.
+/**
+ * Return the scoped boundary key for an insert, repairing legacy rows whose
+ * stored key the generator rejects (#21282): rows written by older releases
+ * (e.g. the `zz` end-of-list sentinel) would otherwise abort the whole insert —
+ * including the boot-time provider registry sync — with `invalid order key`.
+ *
+ * The run of invalid keys between the scope extremum and the nearest valid
+ * neighbour is re-keyed outward from that neighbour, so the replacement keys
+ * are handed out in the rows' original relative order — repairing from the
+ * extremum inward instead would reverse the legacy rows. All rows sharing an
+ * offending value are re-keyed onto the same new key — they were mutually
+ * unordered anyway. A warning is logged per repaired value, and the returned
+ * key is the run's outermost replacement, i.e. the scope's new extremum, so
+ * the insert proceeds normally and lands beyond (or before) every pre-existing
+ * row.
+ */
 function selectRepairedBoundaryKey(
   tx: TxLike,
   table: TableWithOrderKey,

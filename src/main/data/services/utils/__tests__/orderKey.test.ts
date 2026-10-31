@@ -1,8 +1,9 @@
-import { ErrorCode } from '@shared/data/api/errors'
 import { setupTestDatabase } from '@test-helpers/db'
 import { asc, eq } from 'drizzle-orm'
 import { sqliteTable, text } from 'drizzle-orm/sqlite-core'
 import { beforeAll, describe, expect, it } from 'vitest'
+
+import { ErrorCode } from '@shared/data/api/errors'
 
 import {
   applyMoves,
@@ -669,7 +670,9 @@ describe('orderKey', () => {
     })
 
     it('re-keys every legacy value still sorting past the repaired tail, keeping the batch last', async () => {
-      // Repairing only 'zz' would leave the invalid 'zy' beyond the inserted batch.
+      // 'zy' is invalid and sorts below the 'zz' sentinel but above every
+      // generator-valid key: repairing only the boundary value must not leave
+      // it (or any other invalid value) after the inserted batch.
       seedRawKeys([
         { id: 'keep-a', orderKey: 'a0' },
         { id: 'legacy-zy', orderKey: 'zy' },
@@ -714,7 +717,9 @@ describe('orderKey', () => {
     })
 
     it('preserves the relative order of multiple repaired tail rows', async () => {
-      // Repair the whole invalid tail without reversing its original order.
+      // z0 < zy < zz are all legacy-invalid and sort above every valid key:
+      // re-keying them must keep their original relative order instead of
+      // handing the new keys out extremum-first (zz → zy → z0).
       seedRawKeys([
         { id: 'keep-a', orderKey: 'a0' },
         { id: 'legacy-z0', orderKey: 'z0' },

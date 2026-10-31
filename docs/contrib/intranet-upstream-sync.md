@@ -7,9 +7,52 @@ sources:
   - src/main/features/knowledge/base/KnowledgeBaseAdminService.ts
   - src/main/features/knowledge/tasks/checkFileProcessingResultJobHandler.ts
   - src/renderer/utils/knowledgeFileEntry.ts
+  - src/main/core/preboot/intranetNetworkGuard.ts
+  - src/main/services/proxy/NodeProxyBackend.ts
+  - src/renderer/pages/settings/ModelSettings/ModelSettings.tsx
 ---
 
-# 內網版上游修復同步記錄
+# 內網版上游同步記錄
+
+## 2026-10-31：完整升級至 v2.1.9
+
+- 本節取代下方六項 backport 的版本與排除決策。下方內容保留作為歷史記錄。
+- 合併來源固定為正式 `v2.1.9`，提交 `c3b1a786f0258c910aece7662adb1c2c887b784e`。
+- 內網合併前提交為 `c294eee91464bd153be5df2acc84ff1951f51ca8`。套件版本改為 `2.1.9`。
+- 採用上游依賴與追加的 SQLite migrations。不得重寫已發布的 `0000`–`0016`。
+- 保留中央白名單、獨立停用旗標、企業 Provider、v1 資料遷移及顯式輔助視覺模型。
+- 修復新版 Sentry 初始化、Agent webview、媒體 session handler、Node 無代理模式及顯式 dispatcher 的政策繞過。
+- 在遷移與 lifecycle 啟動前安裝 Node 網路限制。白名單仍由 BootConfig 統一提供。
+- 在預設模型設定新增輔助視覺模型。預設為空，可顯式選取或清除，不連動主模型。只接受啟用供應商的已啟用視覺模型，排除純圖片生成模型。
+
+### 發布條件與安全邊界
+
+1. 通過 `pnpm check:all`、內網建置及資料升級驗證。
+2. 正常快轉推送 `2.0`。不要強制推送，不要推送 `main`。
+3. 核對四組平台建置、八個安裝檔與 SHA-256 清單。
+4. 使用 `intranet-v2.1.9-<提交前八碼>`，不取代 v1 Latest。
+
+原始碼驗證於 2026-11-01 完成，包含完整測試、靜態檢查、六旗標內網建置及 macOS arm64 隔離介面驗證。安裝包發布須由同一提交的 Actions 品質檢查及四組平台建置全部通過後執行。
+
+- `pnpm check --all --group checks` 通過，包含型別、格式、翻譯、文件與 migration chain。
+- 完整 Vitest 測試通過：2,852 個測試檔案、41,093 項測試成功，66 項略過，沒有未處理錯誤。
+- 真實 Electron 驗證空白白名單拒絕、顯式允許後連線成功、重新載入後保留及清空後再次拒絕。
+- 真實 Electron 驗證輔助視覺模型預設為「無」，選單提供「無」，清除後重新載入仍保持停用。
+- 已填入企業供應商及對話資料的 2.0.9 SQLite 資料庫可升級至 2.1.9，重跑及重開後仍保留資料。
+
+目標測試通過不代表所有平台安裝包已完成離線驗收。
+應用程式 HTTP(S) 攔截不是作業系統網路沙箱。外部 CLI、git、npm、Python、Agent 子進程及任意 socket 仍需企業出口防火牆或隔離環境。
+設定代理環境變數不等於已限制上述流量。部署者必須配置並驗證企業出口政策。
+上游選用的模型、語音 runtime 及工具不全部隨包提供。必要資源須預置或使用已核准的內部來源，不能依賴首次公網下載。
+安裝包未經平台程式碼簽章。必須明示企業驗收與簽章狀態。
+
+### 歷史相容性說明
+
+下方六項 backport 中，聊天無內容等待上限為 120 分鐘，顯式逾時仍優先。
+損壞的本地圖片會轉成具名附件失敗提示。儲存的附件與歷史訊息不變。
+嚴格解碼可能拒絕寬鬆檢視器仍可顯示的損壞圖片。使用者應替換成有效圖片。
+此說明由已移除的 `v2-refactor-temp` breaking-changes 記錄遷入。
+
 
 ## 2026-10-31：從 v2.1.9 選取六項修復
 

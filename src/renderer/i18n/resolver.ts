@@ -2,22 +2,25 @@ import 'dayjs/locale/de'
 import 'dayjs/locale/el'
 import 'dayjs/locale/es'
 import 'dayjs/locale/fr'
+import 'dayjs/locale/it'
 import 'dayjs/locale/ja'
 import 'dayjs/locale/pt'
 import 'dayjs/locale/ro'
 import 'dayjs/locale/ru'
+import 'dayjs/locale/th'
+import 'dayjs/locale/tr'
 import 'dayjs/locale/vi'
 import 'dayjs/locale/zh-cn'
 import 'dayjs/locale/zh-tw'
-
-import { preferenceService } from '@data/PreferenceService'
-import { loggerService } from '@logger'
-import type { LanguageVarious } from '@shared/data/preference/preferenceTypes'
-import { defaultLanguage } from '@shared/utils/languages'
 import dayjs from 'dayjs'
 import i18n from 'i18next'
 import resourcesToBackend from 'i18next-resources-to-backend'
 import { initReactI18next } from 'react-i18next'
+
+import { loggerService } from '@logger'
+import { preferenceService } from '@renderer/data/PreferenceService'
+import type { LanguageVarious } from '@shared/data/preference/preferenceTypes'
+import { defaultLanguage } from '@shared/utils/languages'
 
 const logger = loggerService.withContext('I18N')
 
@@ -32,11 +35,14 @@ const localeLoaders = {
   'el-GR': () => import('./locales/el-gr.json'),
   'es-ES': () => import('./locales/es-es.json'),
   'fr-FR': () => import('./locales/fr-fr.json'),
+  'it-IT': () => import('./locales/it-it.json'),
   'ja-JP': () => import('./locales/ja-jp.json'),
   'pt-PT': () => import('./locales/pt-pt.json'),
   'ro-RO': () => import('./locales/ro-ro.json'),
   'ru-RU': () => import('./locales/ru-ru.json'),
-  'vi-VN': () => import('./locales/vi-vn.json')
+  'th-TH': () => import('./locales/th-th.json'),
+  'vi-VN': () => import('./locales/vi-vn.json'),
+  'tr-TR': () => import('./locales/tr-tr.json')
 } satisfies Record<LanguageVarious, () => Promise<unknown>>
 
 export const getLanguage = async () => {
@@ -58,9 +64,12 @@ const dayjsLocaleMap: Record<string, string> = {
   'el-GR': 'el',
   'es-ES': 'es',
   'fr-FR': 'fr',
+  'it-IT': 'it',
   'pt-PT': 'pt',
   'ro-RO': 'ro',
-  'vi-VN': 'vi'
+  'th-TH': 'th',
+  'vi-VN': 'vi',
+  'tr-TR': 'tr'
 }
 
 export const setDayjsLocale = (language: string) => {

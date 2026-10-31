@@ -1,10 +1,10 @@
-import { ReorderableList, Sortable } from '@cherrystudio/ui'
 import { closestCenter } from '@dnd-kit/core'
-import Scrollbar from '@renderer/components/Scrollbar'
-import { providerListClasses } from '@renderer/pages/settings/ProviderSettings/primitives/ProviderSettingsPrimitives'
-import type { Provider } from '@shared/data/types/provider'
 import { type ReactNode, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
+
+import { ReorderableList, Scrollbar, Sortable } from '@cherrystudio/ui'
+import { providerListClasses } from '@renderer/pages/settings/ProviderSettings/primitives/ProviderSettingsPrimitives'
+import type { Provider } from '@shared/data/types/provider'
 
 import { groupProvidersByPreset } from './providerGrouping'
 import ProviderListGroup from './ProviderListGroup'

@@ -1,3 +1,6 @@
+import type { TFunction } from 'i18next'
+import { Archive, Pin, PinOff, Smile, SquarePen } from 'lucide-react'
+
 import { createActionRegistry } from '@renderer/components/chat/actions/actionRegistry'
 import type { ResolvedAction } from '@renderer/components/chat/actions/actionTypes'
 import {
@@ -6,16 +9,16 @@ import {
   buildResourceEntityMenuActionDescriptor,
   RESOURCE_ICON_TYPE_OPTIONS
 } from '@renderer/components/chat/resourceList/base'
+import SidebarShortcutIcon from '@renderer/components/icons/SidebarShortcutIcon'
 import type { AssistantIconType } from '@shared/data/preference/preferenceTypes'
-import type { TFunction } from 'i18next'
-import { Pin, PinOff, Smile, SquarePen, Trash2 } from 'lucide-react'
 
 export interface AgentGroupActionContext {
   agentId: string
   assistantIconType: AssistantIconType
-  deleteTasksOnly?: boolean
+  deleteSessionsOnly?: boolean
   deleteAgentDisabled?: boolean
   onEdit: (agentId: string) => void
+  onArchiveSessions: (agentId: string) => void | Promise<void>
   onDeleteAgent: (agentId: string) => void | Promise<void>
   onSetAgentIconType: (iconType: AssistantIconType) => void | Promise<void>
   onTogglePin: (agentId: string) => void | Promise<void>
@@ -56,8 +59,17 @@ for (const type of RESOURCE_ICON_TYPE_OPTIONS) {
 }
 
 agentGroupActionRegistry.registerCommand({
-  id: 'agent-group.delete-agent',
+  id: 'agent-group.archive-sessions',
   availability: ({ deleteAgentDisabled }) => ({ enabled: !deleteAgentDisabled }),
+  run: ({ agentId, onArchiveSessions }) => onArchiveSessions(agentId)
+})
+
+agentGroupActionRegistry.registerCommand({
+  id: 'agent-group.archive-agent',
+  availability: ({ deleteAgentDisabled, deleteSessionsOnly }) => ({
+    visible: !deleteSessionsOnly,
+    enabled: !deleteAgentDisabled
+  }),
   run: ({ agentId, onDeleteAgent }) => onDeleteAgent(agentId)
 })
 
@@ -87,7 +99,7 @@ agentGroupActionRegistry.registerAction(
     commandId: 'agent-group.toggle-sidebar',
     label: ({ sidebarPinned, t }) =>
       sidebarPinned ? t('launchpad.unpin_from_sidebar') : t('launchpad.pin_to_sidebar'),
-    icon: ({ sidebarPinned }) => (sidebarPinned ? <PinOff size={14} /> : <Pin size={14} />),
+    icon: ({ sidebarPinned }) => <SidebarShortcutIcon size={14} pinned={sidebarPinned} />,
     order: 22
   })
 )
@@ -104,13 +116,23 @@ agentGroupActionRegistry.registerAction(
 
 agentGroupActionRegistry.registerAction(
   buildResourceEntityMenuActionDescriptor({
-    id: 'agent-group.delete-agent',
-    commandId: 'agent-group.delete-agent',
-    label: ({ deleteTasksOnly, t }) => t(deleteTasksOnly ? 'agent.session.agent.delete.trigger' : 'agent.delete.title'),
-    icon: () => <Trash2 size={14} className="lucide-custom text-destructive" />,
+    id: 'agent-group.archive-sessions',
+    commandId: 'agent-group.archive-sessions',
+    label: ({ t }) => t('agent.session.archive.trigger'),
+    icon: () => <Archive size={14} />,
     group: 'danger',
-    order: 40,
-    danger: true
+    order: 35
+  })
+)
+
+agentGroupActionRegistry.registerAction(
+  buildResourceEntityMenuActionDescriptor({
+    id: 'agent-group.archive-agent',
+    commandId: 'agent-group.archive-agent',
+    label: ({ t }) => t('common.archive'),
+    icon: () => <Archive size={14} />,
+    group: 'danger',
+    order: 40
   })
 )
 

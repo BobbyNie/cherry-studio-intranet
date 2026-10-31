@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest'
-
-import type { CherryMessagePart } from '@shared/data/types/message'
 import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ButtonHTMLAttributes, ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+import type { CherryMessagePart } from '@shared/data/types/message'
 
 import type { MessageListItem } from '../../types'
 import { MessageListSearch } from '../MessageListSearch'
@@ -163,6 +163,86 @@ describe('MessageListSearch', () => {
     scope.remove()
   })
 
+  it('navigates and highlights mounted intermediate assistant text when kept inline', async () => {
+    const customHighlights = installCustomHighlightsMock()
+    const scope = document.createElement('div')
+    for (const [index, text] of [
+      [0, 'first apple'],
+      [2, 'second apple'],
+      [4, 'final apple']
+    ] as const) {
+      const partElement = document.createElement('div')
+      partElement.dataset.messagePartId = `a1-part-${index}`
+      partElement.textContent = text
+      scope.appendChild(partElement)
+    }
+    document.body.appendChild(scope)
+
+    const scrollToRange = vi.fn()
+    const view = render(
+      <MessageListSearch
+        messages={[
+          {
+            id: 'a1',
+            role: 'assistant',
+            status: 'success',
+            topicId: 'topic-1',
+            createdAt: '2026-01-01T00:00:00.000Z'
+          }
+        ]}
+        partsByMessageId={{
+          a1: [
+            { type: 'text', text: 'first apple' },
+            { type: 'dynamic-tool', toolCallId: 'read', toolName: 'Read', state: 'output-available' },
+            { type: 'text', text: 'second apple' },
+            { type: 'dynamic-tool', toolCallId: 'read', toolName: 'Read', state: 'output-available' },
+            { type: 'text', text: 'final apple' }
+          ] as CherryMessagePart[]
+        }}
+        renderUserTextAsMarkdown={false}
+        keepIntermediateAssistantText
+        excludedMessageIds={NO_EXCLUDED_MESSAGE_IDS}
+        isStreaming={false}
+        locateMessage={vi.fn()}
+        scrollToRange={scrollToRange}
+        getOuterScroller={() => scope}
+        scopeRef={{ current: scope }}
+      />
+    )
+
+    try {
+      const user = userEvent.setup()
+      act(() => commandMock.handler?.())
+      await user.type(screen.getByRole('textbox'), 'apple')
+      expect(await screen.findByText('3')).toBeInTheDocument()
+      const next = screen.getByRole('button', { name: 'common.next' })
+
+      await user.click(next)
+      await waitFor(() => expect(scrollToRange).toHaveBeenCalledTimes(1))
+      expect((scrollToRange.mock.calls[0][0] as Range).toString()).toBe('apple')
+      expect(
+        (scrollToRange.mock.calls[0][0] as Range).commonAncestorContainer.parentElement?.dataset.messagePartId
+      ).toBe('a1-part-0')
+      await waitFor(() =>
+        expect(customHighlights.highlights.set).toHaveBeenCalledWith('message-search-current', expect.anything())
+      )
+
+      customHighlights.highlights.set.mockClear()
+      await user.click(next)
+      await waitFor(() => expect(scrollToRange).toHaveBeenCalledTimes(2))
+      expect(
+        (scrollToRange.mock.calls[1][0] as Range).commonAncestorContainer.parentElement?.dataset.messagePartId
+      ).toBe('a1-part-2')
+      await waitFor(() =>
+        expect(customHighlights.highlights.set).toHaveBeenCalledWith('message-search-current', expect.anything())
+      )
+    } finally {
+      view.unmount()
+      scope.remove()
+      customHighlights.restore()
+    }
+  })
+
   it('refreshes highlights only after exact navigation has visually settled', async () => {
     const customHighlights = installCustomHighlightsMock()
     const animationFrames: FrameRequestCallback[] = []
@@ -197,8 +277,8 @@ describe('MessageListSearch', () => {
         messages={[message]}
         partsByMessageId={{
           a1: [
-            { type: 'text', text: 'apple apple' } as CherryMessagePart,
-            { type: 'text', text: 'apple apple' } as CherryMessagePart
+            { type: 'text', text: 'apple apple' },
+            { type: 'text', text: 'apple apple' }
           ]
         }}
         renderUserTextAsMarkdown={false}
@@ -264,10 +344,7 @@ describe('MessageListSearch', () => {
       scopeRef: { current: scope }
     }
     const view = render(
-      <MessageListSearch
-        {...props}
-        partsByMessageId={{ a1: [{ type: 'text', text: 'apple apple' } as CherryMessagePart] }}
-      />
+      <MessageListSearch {...props} partsByMessageId={{ a1: [{ type: 'text', text: 'apple apple' }] }} />
     )
 
     act(() => commandMock.handler?.())
@@ -276,18 +353,8 @@ describe('MessageListSearch', () => {
     await waitFor(() => expect(next).toBeEnabled())
 
     await user.click(next)
-    view.rerender(
-      <MessageListSearch
-        {...props}
-        partsByMessageId={{ a1: [{ type: 'text', text: 'banana' } as CherryMessagePart] }}
-      />
-    )
-    view.rerender(
-      <MessageListSearch
-        {...props}
-        partsByMessageId={{ a1: [{ type: 'text', text: 'apple apple' } as CherryMessagePart] }}
-      />
-    )
+    view.rerender(<MessageListSearch {...props} partsByMessageId={{ a1: [{ type: 'text', text: 'banana' }] }} />)
+    view.rerender(<MessageListSearch {...props} partsByMessageId={{ a1: [{ type: 'text', text: 'apple apple' }] }} />)
     act(() => {
       const partElement = document.createElement('div')
       partElement.dataset.messagePartId = 'a1-part-0'
@@ -332,7 +399,7 @@ describe('MessageListSearch', () => {
     render(
       <MessageListSearch
         messages={[message]}
-        partsByMessageId={{ u1: [{ type: 'text', text: 'preview only hidden apple' } as CherryMessagePart] }}
+        partsByMessageId={{ u1: [{ type: 'text', text: 'preview only hidden apple' }] }}
         renderUserTextAsMarkdown={false}
         excludedMessageIds={NO_EXCLUDED_MESSAGE_IDS}
         isStreaming={false}
@@ -378,11 +445,7 @@ describe('MessageListSearch', () => {
       scopeRef: { current: scope }
     }
     const view = render(
-      <MessageListSearch
-        {...props}
-        isStreaming
-        partsByMessageId={{ a1: [{ type: 'text', text: 'banana' } as CherryMessagePart] }}
-      />
+      <MessageListSearch {...props} isStreaming partsByMessageId={{ a1: [{ type: 'text', text: 'banana' }] }} />
     )
 
     act(() => commandMock.handler?.())
@@ -430,8 +493,8 @@ describe('MessageListSearch', () => {
       <MessageListSearch
         messages={messages}
         partsByMessageId={{
-          a1: [{ type: 'text', text: 'apple apple' } as CherryMessagePart],
-          a2: [{ type: 'text', text: 'another apple' } as CherryMessagePart]
+          a1: [{ type: 'text', text: 'apple apple' }],
+          a2: [{ type: 'text', text: 'another apple' }]
         }}
         renderUserTextAsMarkdown={false}
         excludedMessageIds={NO_EXCLUDED_MESSAGE_IDS}

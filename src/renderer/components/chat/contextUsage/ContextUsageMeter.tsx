@@ -1,5 +1,6 @@
-import { cn } from '@renderer/utils/style'
 import { type ComponentPropsWithoutRef, type CSSProperties, type Ref } from 'react'
+
+import { cn } from '@renderer/utils/style'
 
 import { getContextUsageColor, normalizeContextUsagePercentage } from './contextUsageColor'
 
@@ -45,7 +46,7 @@ export function ContextUsageMeter({
           '--context-usage-progress': `${normalizedPercentage}%`
         } as CSSProperties
       }>
-      <span aria-hidden className="absolute inset-[2px] rounded-full bg-card" />
+      <span aria-hidden className="absolute inset-[2px] rounded-full bg-composer-surface" />
     </span>
   )
 }

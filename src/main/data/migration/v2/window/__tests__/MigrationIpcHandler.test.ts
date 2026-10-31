@@ -1,8 +1,11 @@
+import path from 'node:path'
+
+import { app, dialog, ipcMain, type IpcMainInvokeEvent, shell } from 'electron'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
 import { application } from '@application'
 import type { MigrationPaths } from '@data/migration/v2/core/MigrationPaths'
 import { MigrationIpcChannels, type MigrationProgress, type MigrationResult } from '@shared/data/migration/v2/types'
-import { app, dialog, ipcMain, type IpcMainInvokeEvent, shell } from 'electron'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 // Shared mock fns so each test can configure return values.
 const diagnosticModuleState = vi.hoisted(() => ({ loadCount: 0 }))
@@ -105,7 +108,7 @@ describe('MigrationIpcHandler', () => {
 
   const invoke = (channel: string, ...args: unknown[]) => invokeWithEvent(event, channel, ...args)
   const choosePath = (filePath: string) =>
-    vi.mocked(dialog.showSaveDialog).mockResolvedValue({ canceled: false, filePath } as never)
+    vi.mocked(dialog.showSaveDialog).mockResolvedValue({ canceled: false, filePath })
 
   beforeEach(async () => {
     vi.resetAllMocks()
@@ -135,9 +138,9 @@ describe('MigrationIpcHandler', () => {
 
       expect(fsMock.rm.mock.calls.map(([exportPath]) => exportPath)).toEqual(
         expect.arrayContaining([
-          migrationPaths.migrationReduxExportDir,
-          migrationPaths.migrationDexieExportDir,
-          migrationPaths.migrationLocalStorageExportDir
+          path.resolve(migrationPaths.migrationReduxExportDir),
+          path.resolve(migrationPaths.migrationDexieExportDir),
+          path.resolve(migrationPaths.migrationLocalStorageExportDir)
         ])
       )
       expect(fsMock.rm).toHaveBeenCalledTimes(3)
@@ -322,8 +325,8 @@ describe('MigrationIpcHandler', () => {
     it('rejects a second save while the first save is still in flight', async () => {
       let resolveFirstSave: (result: 'included') => void = () => undefined
       vi.mocked(dialog.showSaveDialog)
-        .mockResolvedValueOnce({ canceled: false, filePath: '/chosen/first.zip' } as never)
-        .mockResolvedValueOnce({ canceled: false, filePath: '/chosen/second.zip' } as never)
+        .mockResolvedValueOnce({ canceled: false, filePath: '/chosen/first.zip' })
+        .mockResolvedValueOnce({ canceled: false, filePath: '/chosen/second.zip' })
       diagnosticMocks.saveBundle
         .mockImplementationOnce(
           () =>
@@ -477,7 +480,11 @@ describe('MigrationIpcHandler', () => {
       )
 
       expect(fsMock.mkdir).toHaveBeenCalledWith(migrationPaths.migrationLocalStorageExportDir, { recursive: true })
-      expect(fsMock.writeFile).toHaveBeenCalledWith(migrationPaths.migrationLocalStorageExportFile, '[]', 'utf-8')
+      expect(fsMock.writeFile).toHaveBeenCalledWith(
+        path.join(migrationPaths.migrationLocalStorageExportDir, 'localStorage.json'),
+        '[]',
+        'utf-8'
+      )
       expect(fsMock.appendFile).not.toHaveBeenCalled()
     })
 
@@ -491,7 +498,7 @@ describe('MigrationIpcHandler', () => {
       )
 
       expect(fsMock.appendFile).toHaveBeenCalledWith(
-        `${migrationPaths.migrationDexieExportDir}/message_blocks.json`,
+        path.join(migrationPaths.migrationDexieExportDir, 'message_blocks.json'),
         '{"id":"b1"}',
         'utf-8'
       )
@@ -681,9 +688,9 @@ describe('MigrationIpcHandler', () => {
 
       expect(fsMock.rm.mock.calls.map(([exportPath]) => exportPath)).toEqual(
         expect.arrayContaining([
-          migrationPaths.migrationReduxExportDir,
-          migrationPaths.migrationDexieExportDir,
-          migrationPaths.migrationLocalStorageExportDir
+          path.resolve(migrationPaths.migrationReduxExportDir),
+          path.resolve(migrationPaths.migrationDexieExportDir),
+          path.resolve(migrationPaths.migrationLocalStorageExportDir)
         ])
       )
       expect(fsMock.rm).toHaveBeenCalledTimes(3)
@@ -787,9 +794,9 @@ describe('MigrationIpcHandler', () => {
       expect(result).toBe(true)
       expect(fsMock.rm.mock.calls.map(([exportPath]) => exportPath)).toEqual(
         expect.arrayContaining([
-          migrationPaths.migrationReduxExportDir,
-          migrationPaths.migrationDexieExportDir,
-          migrationPaths.migrationLocalStorageExportDir
+          path.resolve(migrationPaths.migrationReduxExportDir),
+          path.resolve(migrationPaths.migrationDexieExportDir),
+          path.resolve(migrationPaths.migrationLocalStorageExportDir)
         ])
       )
       expect(fsMock.rm).toHaveBeenCalledTimes(3)

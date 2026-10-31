@@ -25,7 +25,16 @@ vi.mock('react-i18next', () => ({
 }))
 
 vi.mock('@renderer/hooks/useModel', () => ({
-  useDefaultModel: () => ({ defaultModel: undefined })
+  useDefaultModel: () => ({ defaultModel: undefined }),
+  useModels: () => ({ models: [] })
+}))
+
+vi.mock('@renderer/components/ModelSelector', () => ({
+  useIsModelSelectable: () => () => true
+}))
+
+vi.mock('@renderer/hooks/agent/useAgentModelFilter', () => ({
+  useAgentModelFilter: () => () => true
 }))
 
 vi.mock('@renderer/ipc', () => ({

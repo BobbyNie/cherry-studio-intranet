@@ -1,3 +1,5 @@
+import { isToolUIPart, readUIMessageStream } from 'ai'
+
 /**
  * Window-level owner of streaming overlay state shared by topic and agent-session
  * consumers (execution readers, live snapshots, interval-batched flushes). Extracted
@@ -44,7 +46,6 @@ import { loggerService } from '@logger'
 import type { ActiveExecution } from '@shared/ai/transport'
 import type { CherryMessagePart, CherryUIMessage } from '@shared/data/types/message'
 import type { UniqueModelId } from '@shared/data/types/model'
-import { isToolUIPart, readUIMessageStream } from 'ai'
 
 import { TopicStreamSubscription } from './TopicStreamSubscription'
 
@@ -64,6 +65,8 @@ interface ExecutionOverlayView {
   /** Latest assistant snapshot per execution, in insertion order. */
   liveAssistants: CherryUIMessage[]
 }
+
+type UpdateListener = (executionId: string, event: Pick<ExecutionFinishEvent, 'attemptId' | 'message'>) => void
 
 type FinishListener = (executionId: string, event: ExecutionFinishEvent) => void
 
@@ -114,6 +117,7 @@ interface Entry {
   lastCommitAt: number
   listeners: Set<() => void>
   finishListeners: Set<FinishListener>
+  updateListeners: Set<UpdateListener>
   lastActiveAt: number
   /** Set when refCount hits 0. The next syncExecutions reconciles: snapshots
    *  whose execution is no longer active are dropped, because the terminal
@@ -158,10 +162,10 @@ function pickSeed(
   seedFromEmpty = false
 ): CherryUIMessage | undefined {
   if (!anchorMessageId) return undefined
-  if (seedFromEmpty) return { id: anchorMessageId, role: 'assistant', parts: [] } as CherryUIMessage
+  if (seedFromEmpty) return { id: anchorMessageId, role: 'assistant', parts: [] }
   const found = uiMessages.find((m) => m.id === anchorMessageId)
   if (!found) {
-    return { id: anchorMessageId, role: 'assistant', parts: [] } as CherryUIMessage
+    return { id: anchorMessageId, role: 'assistant', parts: [] }
   }
   // readUIMessageStream mutates `message.parts` in place. `found` is the live, render-stable
   // SWR-derived row whose `parts` array aliases the SWR cache, so seeding the reader with it
@@ -236,7 +240,7 @@ function shareSettledPartReferences(
 function computeView(snapshots: Record<string, CherryUIMessage>): ExecutionOverlayView {
   const overlay: Record<string, CherryMessagePart[]> = {}
   for (const snapshot of Object.values(snapshots)) {
-    if (snapshot?.parts?.length) overlay[snapshot.id] = snapshot.parts as CherryMessagePart[]
+    if (snapshot?.parts?.length) overlay[snapshot.id] = snapshot.parts
   }
   const liveAssistants = Object.values(snapshots).filter((s): s is CherryUIMessage => s?.role === 'assistant')
   return { overlay, liveAssistants }
@@ -363,6 +367,13 @@ export class ExecutionStreamOverlayService {
     return this.#entries.get(topicId)?.view ?? EMPTY_VIEW
   }
 
+  onUpdate(topicId: string, listener: UpdateListener): () => void {
+    const entry = this.#entries.get(topicId)
+    if (!entry) return () => {}
+    entry.updateListeners.add(listener)
+    return () => entry.updateListeners.delete(listener)
+  }
+
   onFinish(topicId: string, listener: FinishListener): () => void {
     const entry = this.#entries.get(topicId)
     if (!entry) return () => {}
@@ -453,6 +464,7 @@ export class ExecutionStreamOverlayService {
       lastCommitAt: 0,
       listeners: new Set(),
       finishListeners: new Set(),
+      updateListeners: new Set(),
       lastActiveAt: Date.now(),
       needsRemountReconcile: false
     }
@@ -520,7 +532,7 @@ export class ExecutionStreamOverlayService {
 
   #liveReaderExecutionIds(entry: Entry): Set<string> {
     const ids = new Set<string>()
-    for (const handle of entry.readers.values()) ids.add(handle.executionId as string)
+    for (const handle of entry.readers.values()) ids.add(handle.executionId)
     return ids
   }
 
@@ -601,13 +613,19 @@ export class ExecutionStreamOverlayService {
             if (!cancelled) logger.warn('readUIMessageStream error', { topicId, executionId, err })
           }
         })) {
-          if (cancelled) break
-          const sharedParts = shareSettledPartReferences(
-            last?.parts as CherryMessagePart[] | undefined,
-            snapshot.parts as CherryMessagePart[]
-          )
+          // cancelBranch terminates the input; drain queued output so the SDK
+          // can close its controller without an iterator cancellation racing it.
+          if (cancelled) continue
+          const sharedParts = shareSettledPartReferences(last?.parts, snapshot.parts)
           const nextSnapshot = sharedParts === snapshot.parts ? snapshot : { ...snapshot, parts: sharedParts }
           last = nextSnapshot
+          for (const listener of [...entry.updateListeners]) {
+            try {
+              listener(executionId, { attemptId, message: nextSnapshot })
+            } catch (err) {
+              logger.warn('update listener threw', { topicId, executionId, err })
+            }
+          }
           this.#queueSnapshot(entry, executionId, nextSnapshot, readerEpoch, readerVersion)
         }
       } catch (err) {

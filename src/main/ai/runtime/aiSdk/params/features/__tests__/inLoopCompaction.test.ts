@@ -1,6 +1,8 @@
-import type * as AiCore from '@cherrystudio/ai-core'
 import type { ModelMessage } from 'ai'
 import { describe, expect, it, vi } from 'vitest'
+
+import type * as AiCore from '@cherrystudio/ai-core'
+import type * as TextTokenizer from '@main/ai/tokens/textTokenizer'
 
 const compactModelMessages = vi.fn()
 vi.mock('@cherrystudio/ai-core', async (importOriginal) => ({
@@ -13,6 +15,22 @@ vi.mock('@main/ai/agentSession/topic', () => ({
 vi.mock('@main/data/services/TemporaryChatService', () => ({
   temporaryChatService: { hasTopic: (id: string) => id.startsWith('temp:') }
 }))
+
+/** Every string the token counter is asked to score, in order. */
+const countedTexts: string[] = []
+vi.mock('@main/ai/tokens/textTokenizer', async (importOriginal) => {
+  const actual = await importOriginal<typeof TextTokenizer>()
+  return {
+    ...actual,
+    tokenxTokenizer: {
+      ...actual.tokenxTokenizer,
+      count: (text: string) => {
+        countedTexts.push(text)
+        return actual.tokenxTokenizer.count(text)
+      }
+    }
+  }
+})
 
 import { computeKeepRecentTurns, inLoopCompactionFeature } from '../inLoopCompaction'
 
@@ -36,16 +54,20 @@ const scope = (overrides: {
   contextWindow?: number
   enabled?: boolean
   compressEnabled?: boolean
+  thresholdPercent?: number
   compressionModel?: unknown
   adapterFamily?: string
 }) =>
   ({
-    request: { chatId: overrides.chatId, contextOwner: overrides.contextOwner },
+    request: {
+      conversation: { id: overrides.chatId ?? 'no-topic', topicId: overrides.chatId },
+      contextOwner: overrides.contextOwner
+    },
     model: { id: 'prov::model', contextWindow: overrides.contextWindow },
     provider: provider(overrides.adapterFamily),
     contextSettings: {
       enabled: overrides.enabled ?? true,
-      compress: { enabled: overrides.compressEnabled ?? true }
+      compress: { enabled: overrides.compressEnabled ?? true, thresholdPercent: overrides.thresholdPercent ?? 80 }
     },
     compressionModel: 'compressionModel' in overrides ? overrides.compressionModel : COMPRESSION_MODEL
   }) as any
@@ -100,7 +122,7 @@ describe('inLoopCompactionFeature', () => {
     expect(inLoopCompactionFeature.applies?.(scope({ chatId: 'topic-1', contextWindow: CONTEXT_WINDOW }))).toBe(true)
   })
 
-  it('does not apply when chatId is missing', () => {
+  it('does not apply when the conversation has no topic', () => {
     expect(inLoopCompactionFeature.applies?.(scope({ contextWindow: CONTEXT_WINDOW }))).toBe(false)
   })
 
@@ -216,6 +238,37 @@ describe('inLoopCompactionFeature', () => {
     const { maxOutputTokens, maxInputTokens } = compactModelMessages.mock.calls[0][2]
     expect(maxOutputTokens + maxInputTokens).toBeLessThan(100_000) // fits the window
     expect(result).toEqual({ messages: compacted })
+  })
+
+  // The keep budget is a fraction of the TRIGGER, not of the window: sized
+  // against the window (the old 0.3x) it EXCEEDS the trigger below 30%, so the
+  // fold kept the entire history — handing back a prompt still over budget for
+  // the next step to re-fold, one summarizer round trip per step.
+  it('keeps a fold target under the trigger at a low threshold', async () => {
+    compactModelMessages.mockClear()
+    compactModelMessages.mockResolvedValue([userMessage(10)])
+    const prepareStep = getPrepareStep(
+      scope({ chatId: 'topic-1', contextWindow: CONTEXT_WINDOW, thresholdPercent: 20 })
+    )
+    // Trigger = 20% of 100k = 20k; 30 turns x ~1k = ~30k is over it.
+    const messages = Array.from({ length: 30 }, (_, i) => (i % 2 === 0 ? userMessage(1000) : assistantMessage(1000)))
+    await prepareStep({ messages } as any)
+    expect(compactModelMessages).toHaveBeenCalledOnce()
+    // Keep budget = 0.375 x 20k = 7.5k, so ~8 of the ~1k turns survive — well
+    // under the trigger. A window-relative budget (0.3 x 100k = 30k) would have
+    // swallowed all 30 and handed back a prompt still over budget.
+    expect(compactModelMessages.mock.calls[0][2].keepRecentTurns).toBeLessThan(20)
+  })
+
+  it('honors a configured threshold below the default', async () => {
+    compactModelMessages.mockClear()
+    compactModelMessages.mockResolvedValue([userMessage(10)])
+    const prepareStep = getPrepareStep(
+      scope({ chatId: 'topic-1', contextWindow: CONTEXT_WINDOW, thresholdPercent: 50 })
+    )
+    // ~60k tokens: under the 80k default trigger, over the 50k configured one.
+    await prepareStep({ messages: [userMessage(60_000)] } as any)
+    expect(compactModelMessages).toHaveBeenCalledOnce()
   })
 
   // The summarize call goes to the COMPRESSOR, so its budget must come from the
@@ -407,6 +460,28 @@ describe('inLoopCompactionFeature', () => {
     expect(result).toEqual({ messages: [...fold, ...grown.slice(1)] })
   })
 
+  it('does not re-estimate the folded prefix on later steps (cached prefix tokens)', async () => {
+    compactModelMessages.mockClear()
+    const prepareStep = getPrepareStep()
+
+    // Step 1 folds; the folded prefix carries a marker string.
+    const original = [userMessage(90_000)]
+    const prefix: ModelMessage = { role: 'user', content: `PREFIXMARKER ${'word '.repeat(10)}` }
+    compactModelMessages.mockResolvedValueOnce([prefix])
+    await prepareStep({ messages: original } as any)
+
+    countedTexts.length = 0
+    // Step 2 appends a small delta; the folded view fits, so no new fold —
+    // and the trigger estimate must come from the cached prefix tokens plus
+    // the increment only, never re-counting the prefix text.
+    const grown = [...original, assistantMessage(5), toolMessage(5)]
+    const result = await prepareStep({ messages: grown } as any)
+
+    expect(compactModelMessages).toHaveBeenCalledTimes(1)
+    expect(result).toEqual({ messages: [prefix, ...grown.slice(1)] })
+    expect(countedTexts.some((t) => t.includes('PREFIXMARKER'))).toBe(false)
+  })
+
   it('passes at least one recent turn to keep when over budget', async () => {
     compactModelMessages.mockClear()
     compactModelMessages.mockResolvedValue([userMessage(10)])
@@ -457,6 +532,18 @@ describe('inLoopCompactionFeature', () => {
     const result = await prepareStep({ messages, steps } as any)
     expect(result).toBeUndefined()
     expect(compactModelMessages).not.toHaveBeenCalled()
+  })
+
+  it('does not compress a continuation response solely because its prompt was billed twice', async () => {
+    const prepareStep = getPrepareStep()
+    const messages = [userMessage(100), assistantMessage(100), toolMessage(100)]
+    const steps = [
+      {
+        usage: { inputTokens: 100_100, outputTokens: 200, totalTokens: 100_300 },
+        providerMetadata: { google: { initialPromptTokenCount: 50_000 } }
+      }
+    ]
+    expect(await prepareStep({ messages, steps } as any)).toBeUndefined()
   })
 })
 

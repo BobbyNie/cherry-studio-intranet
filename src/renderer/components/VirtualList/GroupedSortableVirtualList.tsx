@@ -1,11 +1,12 @@
-import { BlurCancelPointerSensor } from '@cherrystudio/ui'
 import type { DragEndEvent, DragOverEvent, DragStartEvent, UniqueIdentifier } from '@dnd-kit/core'
 import { DndContext, DragOverlay, KeyboardSensor, useDroppable, useSensor, useSensors } from '@dnd-kit/core'
 import { SortableContext, type SortingStrategy, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
-import { CSS } from '@dnd-kit/utilities'
+import { CSS, useCombinedRefs } from '@dnd-kit/utilities'
 import type React from 'react'
 import { memo, useCallback, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+
+import { BlurCancelPointerSensor } from '@cherrystudio/ui'
 
 import DynamicVirtualList, { type DynamicVirtualListProps } from './DynamicVirtualList'
 import { buildGroupedVirtualRows, type GroupedVirtualListGroup, type GroupedVirtualListRow } from './GroupedVirtualList'
@@ -150,8 +151,12 @@ export type GroupedSortableVirtualListDragCapabilities = {
   itemCrossGroup?: boolean
 }
 
-export interface GroupedSortableVirtualListProps<TGroup, TItem, THeader = TGroup, TFooter = unknown>
-  extends BaseDynamicVirtualListProps<TGroup, TItem, THeader, TFooter> {
+export interface GroupedSortableVirtualListProps<
+  TGroup,
+  TItem,
+  THeader = TGroup,
+  TFooter = unknown
+> extends BaseDynamicVirtualListProps<TGroup, TItem, THeader, TFooter> {
   groups: readonly GroupedVirtualListGroup<TGroup, TItem, THeader, TFooter>[]
   getGroupId: (group: TGroup, groupIndex: number) => UniqueIdentifier
   getGroupBoundaryId?: (group: TGroup, groupIndex: number) => UniqueIdentifier
@@ -578,7 +583,7 @@ function SortableItemRow<TGroup, TItem>({
     activeDragState?.active !== undefined &&
     isItemDragData(activeDragState.active) &&
     activeDragState.active.itemId === data.itemId
-  const { attributes, isDragging, listeners, setNodeRef, transform, transition } = useSortable({
+  const { attributes, isDragging, listeners, setActivatorNodeRef, setNodeRef, transform, transition } = useSortable({
     id: toItemSortableId(data.itemId),
     data,
     disabled: {
@@ -586,10 +591,11 @@ function SortableItemRow<TGroup, TItem>({
       droppable: disabled || (dropTargetRowState.isBlocked && !isActiveItem)
     }
   })
+  const setSortableNodeRef = useCombinedRefs(setNodeRef, setActivatorNodeRef)
 
   return (
     <div
-      ref={setNodeRef}
+      ref={setSortableNodeRef}
       data-dragging={isDragging || undefined}
       {...dropTargetRowState.props}
       className={joinClassNames(dropTargetRowState.props.className, dropIndicatorPosition ? 'relative' : undefined)}
@@ -674,15 +680,16 @@ function SortableGroupHeaderRow<TGroup, TItem>({
     rowId: data.groupId,
     rowType: 'group'
   })
-  const { attributes, isDragging, listeners, setNodeRef, transform, transition } = useSortable({
+  const { attributes, isDragging, listeners, setActivatorNodeRef, setNodeRef, transform, transition } = useSortable({
     id: toGroupSortableId(data.groupId),
     data,
     disabled: disabled || dropTargetRowState.isBlocked
   })
+  const setSortableNodeRef = useCombinedRefs(setNodeRef, setActivatorNodeRef)
 
   return (
     <div
-      ref={setNodeRef}
+      ref={setSortableNodeRef}
       data-dragging={isDragging || undefined}
       {...dropTargetRowState.props}
       className={joinClassNames(dropTargetRowState.props.className, dropIndicatorPosition ? 'relative' : undefined)}
@@ -889,6 +896,29 @@ function GroupedSortableVirtualList<TGroup, TItem, THeader = TGroup, TFooter = u
 
     return targets
   }, [getGroupId, getItemId, rows])
+
+  const groupIndicatorTargets = useMemo(() => {
+    const targets = new Map<UniqueIdentifier, GroupBoundaryIndicatorTargets<TGroup, TItem, THeader, TFooter>>()
+
+    for (const row of rows) {
+      const groupId = getGroupId(row.group, row.groupIndex)
+
+      if (row.type === 'group-header') {
+        targets.set(groupId, {
+          before: { position: 'before', row },
+          after: { position: 'after', row }
+        })
+        continue
+      }
+
+      const groupTargets = targets.get(groupId)
+      if (!groupTargets) continue
+
+      groupTargets.after = { position: 'after', row }
+    }
+
+    return targets
+  }, [getGroupId, rows])
 
   const groupBoundaryIndicatorTargets = useMemo(() => {
     const targets = new Map<UniqueIdentifier, GroupBoundaryIndicatorTargets<TGroup, TItem, THeader, TFooter>>()
@@ -1105,10 +1135,16 @@ function GroupedSortableVirtualList<TGroup, TItem, THeader = TGroup, TFooter = u
       const isGroupDrag = activeDragState?.active !== undefined && !isItemDragData(activeDragState.active)
 
       if (isGroupDrag) {
-        const rowBoundaryId = getEffectiveGroupBoundaryId(row.group, row.groupIndex)
-        if (overDropState.targetGroupId !== rowBoundaryId) return null
+        const targetGroupId = overDropState.targetGroupId
+        const localExtent = groupIndicatorTargets.get(targetGroupId)
+        if (!localExtent) return null
 
-        const target = groupBoundaryIndicatorTargets.get(rowBoundaryId)?.[overDropState.position]
+        const headerRow = localExtent.before.row
+        const boundaryId = getEffectiveGroupBoundaryId(headerRow.group, headerRow.groupIndex)
+        const target =
+          boundaryId === targetGroupId
+            ? groupBoundaryIndicatorTargets.get(boundaryId)?.[overDropState.position]
+            : localExtent[overDropState.position]
         return target?.row === row ? target.position : null
       }
 
@@ -1131,6 +1167,7 @@ function GroupedSortableVirtualList<TGroup, TItem, THeader = TGroup, TFooter = u
       getItemId,
       groupAppendIndicatorTargets,
       groupBoundaryIndicatorTargets,
+      groupIndicatorTargets,
       overDropState
     ]
   )

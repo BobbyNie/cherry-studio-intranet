@@ -1,3 +1,9 @@
+vi.mock('@main/data/bootConfig', async () => {
+  const { mockBootConfigService } = await import('@test-mocks/main/BootConfigService')
+  return { bootConfigService: mockBootConfigService }
+})
+
+import { startTestHttpServer } from '@test-helpers/http/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const appOnMock = vi.fn()
@@ -66,6 +72,20 @@ describe('installIntranetNetworkGuard', () => {
     expect(allowedCallback).toHaveBeenCalledWith({ cancel: false })
   })
 
+  it('guards sessions before they have any web contents', async () => {
+    vi.stubEnv('CHERRY_INTRANET_MODE', 'true')
+    stubElectron()
+    const { installIntranetNetworkGuard } = await loadModule()
+    installIntranetNetworkGuard()
+    const sessionCreated = appOnMock.mock.calls.find(([event]) => event === 'session-created')?.[1]
+    expect(sessionCreated).toBeTypeOf('function')
+    const onBeforeRequest = vi.fn()
+    sessionCreated({ webRequest: { onBeforeRequest } })
+    const callback = vi.fn()
+    onBeforeRequest.mock.calls[0][1]({ url: 'https://unapproved.example/' }, callback)
+    expect(callback).toHaveBeenCalledWith({ cancel: true })
+  })
+
   it('installs at most one handler when called repeatedly', async () => {
     vi.stubEnv('CHERRY_INTRANET_MODE', 'true')
     stubElectron()
@@ -74,6 +94,26 @@ describe('installIntranetNetworkGuard', () => {
     installIntranetNetworkGuard()
     installIntranetNetworkGuard()
 
-    expect(appOnMock).toHaveBeenCalledTimes(1)
+    expect(appOnMock.mock.calls.filter(([event]) => event === 'web-contents-created')).toHaveLength(1)
   })
+})
+
+it('blocks Node traffic before lifecycle proxy services start', async () => {
+  let received = 0
+  const server = await startTestHttpServer((_request, response) => {
+    received++
+    response.end('not allowed')
+  })
+  stubElectron()
+  vi.stubEnv('CHERRY_DISABLE_PUBLIC_NETWORK', 'true')
+  const policy = await import('../intranetNetworkPolicy')
+  policy.setIntranetNetworkAllowlist('')
+  const guard = await loadModule()
+  try {
+    await guard.installIntranetNodeNetworkGuard()
+    await expect(fetch(`http://127.0.0.1:${server.port}/`)).rejects.toThrow()
+    expect(received).toBe(0)
+  } finally {
+    await server.close()
+  }
 })

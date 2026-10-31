@@ -1,10 +1,3 @@
-import { Button, Tooltip } from '@cherrystudio/ui'
-import { CommandContextMenu, type CommandContextMenuExtraItem } from '@renderer/components/command'
-import { OpenInNewWindowIcon } from '@renderer/components/icons/WindowIcons'
-import type { OpenTabOptions, Tab } from '@renderer/hooks/tab'
-import useMacTransparentWindow from '@renderer/hooks/useMacTransparentWindow'
-import { isMac } from '@renderer/utils/platform'
-import { cn } from '@renderer/utils/style'
 import { ArrowLeft, Plus, X } from 'lucide-react'
 import {
   cloneElement,
@@ -18,10 +11,22 @@ import {
 } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { Button, Tooltip } from '@cherrystudio/ui'
+import { CommandContextMenu, type CommandContextMenuExtraItem } from '@renderer/components/command'
+import { OpenInNewWindowIcon } from '@renderer/components/icons/WindowIcons'
+import type { OpenTabOptions, Tab } from '@renderer/hooks/tab'
+import { useLeadingWindowControlsOverlay } from '@renderer/hooks/useLeadingWindowControlsOverlay'
+import useMacTransparentWindow from '@renderer/hooks/useMacTransparentWindow'
+import { MINI_APP_ROUTE_PREFIX } from '@renderer/utils/miniAppKeepAlive'
+import { isMac, isWin } from '@renderer/utils/platform'
+import { cn } from '@renderer/utils/style'
+
 import { WindowControls } from '../WindowControls'
 import { ShellTabBarActions } from './ShellTabBarActions'
 import { TabIcon } from './TabIcon'
 import { useTabDrag } from './useTabDrag'
+
+import './ShellNavigation.css'
 
 // ─── Props ────────────────────────────────────────────────────────────────────
 
@@ -51,13 +56,6 @@ interface DragItemProps {
   onPointerDown: (e: React.PointerEvent) => void
 }
 
-interface TabToneProps {
-  activeClass: string
-  hoverClass: string
-  /** Static equivalent of the hover tint — pins a closing tab's look so it cannot flash. */
-  closingClass: string
-}
-
 // ─── Sub-components ───────────────────────────────────────────────────────────
 
 /**
@@ -68,6 +66,12 @@ interface TabToneProps {
  * shared alias.
  */
 const TAB_DIVIDER_CLASS = 'h-4 w-[1.5px] bg-border/80'
+const DEFAULT_TAB_ICON_SIZE = 14
+const MINI_APP_TAB_ICON_SIZE = 18
+
+function getTabIconSize(tab: Pick<Tab, 'url'>): number {
+  return tab.url.startsWith(MINI_APP_ROUTE_PREFIX) ? MINI_APP_TAB_ICON_SIZE : DEFAULT_TAB_ICON_SIZE
+}
 
 // Pinned/normal zone split — same hairline as the per-tab divider, and it
 // disappears on the same rule, so the two never behave differently side by side.
@@ -85,15 +89,15 @@ const Separator = ({ hidden }: { hidden?: boolean }) => (
 
 type PinnedTabButtonProps = {
   tab: Tab
+  iconSize: number
   isActive: boolean
   onSelect: () => void
   drag: DragItemProps
   tabRef: (el: HTMLButtonElement | null) => void
-  tone: TabToneProps
   ref?: React.Ref<HTMLButtonElement>
 } & Omit<React.ComponentPropsWithoutRef<'button'>, 'onClick' | 'onPointerDown'>
 
-const PinnedTabButton = ({ tab, isActive, onSelect, drag, tabRef, tone, ref, ...rest }: PinnedTabButtonProps) => {
+const PinnedTabButton = ({ tab, iconSize, isActive, onSelect, drag, tabRef, ref, ...rest }: PinnedTabButtonProps) => {
   return (
     <Tooltip placement="bottom" content={tab.title} delay={600}>
       {/* Spread `rest` (which carries injected ContextMenuTrigger props) first so the */}
@@ -106,30 +110,33 @@ const PinnedTabButton = ({ tab, isActive, onSelect, drag, tabRef, tone, ref, ...
           else if (ref) ref.current = el
         }}
         data-tab-id={tab.id}
+        data-active={isActive || undefined}
         type="button"
         onPointerDown={drag.onPointerDown}
         onClick={onSelect}
         title={tab.title}
+        aria-label={tab.title}
         style={{
           ...rest.style,
           transform: `translateX(${drag.translateX}px)`,
-          transition: drag.isDragging || drag.noTransition ? 'none' : 'transform 200ms ease',
+          transition:
+            drag.isDragging || drag.noTransition ? 'none' : 'transform 200ms ease, var(--app-nav-state-transition)',
           zIndex: drag.isDragging ? 50 : 'auto',
           opacity: drag.isGhost ? 0.3 : 1
         }}
         className={cn(
-          'nodrag flex h-7 w-7 items-center justify-center rounded-full transition-colors duration-150 [-webkit-app-region:no-drag]',
+          'shell-navigation-item nodrag flex h-7 w-7 items-center justify-center rounded-full [-webkit-app-region:no-drag]',
           drag.isDragging ? 'cursor-grabbing' : 'cursor-default',
-          isActive ? tone.activeClass : tone.hoverClass,
           rest.className
         )}>
-        <TabIcon tab={tab} size={14} />
+        <TabIcon tab={tab} size={iconSize} />
       </button>
     </Tooltip>
   )
 }
 
-const MACOS_TAB_STRIP_TRAFFIC_LIGHT_RESERVE = 'max(0px, calc(env(titlebar-area-x, 0px) - var(--sidebar-width, 0px)))'
+const MACOS_TAB_STRIP_TRAFFIC_LIGHT_RESERVE =
+  'max(0px, calc(env(titlebar-area-x, 0px) - var(--sidebar-width, 0px) + 2px))'
 
 type FocusedTabButtonProps = {
   tab: Tab
@@ -179,6 +186,7 @@ const FocusedTabButton = ({ tab, onBack, drag, tabRef, ref, ...rest }: FocusedTa
 
 type NormalTabButtonProps = {
   tab: Tab
+  iconSize: number
   isActive: boolean
   onSelect: () => void
   /** Mouse-initiated closes pass the tab's current width so the bar can freeze layout (Chrome-style). */
@@ -196,12 +204,12 @@ type NormalTabButtonProps = {
   showDivider?: boolean
   drag: DragItemProps
   tabRef: (el: HTMLButtonElement | null) => void
-  tone: TabToneProps
   ref?: React.Ref<HTMLButtonElement>
 } & Omit<React.ComponentPropsWithoutRef<'button'>, 'onClick' | 'onPointerDown' | 'style' | 'className'>
 
 const NormalTabButton = ({
   tab,
+  iconSize,
   isActive,
   onSelect,
   onClose,
@@ -213,7 +221,6 @@ const NormalTabButton = ({
   showDivider = false,
   drag,
   tabRef,
-  tone,
   ref,
   ...rest
 }: NormalTabButtonProps) => {
@@ -237,7 +244,7 @@ const NormalTabButton = ({
       onClose()
       return
     }
-    const tabButton = (e.currentTarget as HTMLElement).closest('[data-tab-id]') as HTMLElement | null
+    const tabButton = e.currentTarget.closest('[data-tab-id]') as HTMLElement | null
     // Fractional width: freezing to a rounded offsetWidth would shift every tab
     // boundary at the freeze snap (flexbox resolves fractional widths).
     onClose(tabButton?.getBoundingClientRect().width || undefined)
@@ -252,6 +259,8 @@ const NormalTabButton = ({
       {...rest}
       ref={setRefs}
       data-tab-id={tab.id}
+      data-active={(isClosing ? closingWasActive : isActive) || undefined}
+      data-hovered={(isClosing && !closingWasActive) || undefined}
       type="button"
       // Explicit name: the close button's aria-label must not leak into the
       // tab's accessible name via name-from-content.
@@ -299,28 +308,21 @@ const NormalTabButton = ({
         transition:
           drag.isDragging || drag.noTransition
             ? 'none'
-            : isClosing || isThawing
-              ? isClosing
-                ? 'transform 200ms ease, flex 200ms ease, margin 200ms ease, padding 200ms ease, opacity 40ms linear 140ms'
-                : 'transform 200ms ease, flex 200ms ease, margin 200ms ease, padding 200ms ease, opacity 200ms ease'
-              : 'transform 200ms ease, margin 200ms ease, padding 200ms ease, opacity 200ms ease',
+            : `var(--app-nav-state-transition), ${
+                isClosing || isThawing
+                  ? isClosing
+                    ? 'transform 200ms ease, flex 200ms ease, margin 200ms ease, padding 200ms ease, opacity 40ms linear 140ms'
+                    : 'transform 200ms ease, flex 200ms ease, margin 200ms ease, padding 200ms ease, opacity 200ms ease'
+                  : 'transform 200ms ease, margin 200ms ease, padding 200ms ease, opacity 200ms ease'
+              }`,
         zIndex: drag.isDragging ? 50 : 'auto',
         // Keep the tab opaque through most of the collapse, then fade only near
-        // the end so its surface and outline cannot compress into a vertical line.
+        // the end so its surface cannot compress into a vertical line.
         opacity: drag.isGhost ? 0.3 : isClosing ? 0 : 1
       }}
       className={cn(
-        'nodrag group relative flex h-[30px] min-w-[56px] max-w-[160px] items-center gap-1.5 rounded-[10px] px-2 transition-all duration-150 [-webkit-app-region:no-drag]',
+        'shell-navigation-item nodrag group relative flex h-[30px] min-w-[56px] max-w-[160px] items-center gap-1.5 rounded-[10px] px-2 [-webkit-app-region:no-drag]',
         drag.isDragging ? 'cursor-grabbing' : 'cursor-default',
-        // While closing, pin the tone the tab had when the close started — losing
-        // the active/hover state mid-collapse reads as a white flash.
-        isClosing
-          ? closingWasActive
-            ? tone.activeClass
-            : tone.closingClass
-          : isActive
-            ? tone.activeClass
-            : tone.hoverClass,
         isClosing && 'min-w-0 overflow-hidden px-0'
       )}>
       {/* Chrome-style divider (see TAB_DIVIDER_CLASS), centred in the strip's 4px
@@ -338,9 +340,12 @@ const NormalTabButton = ({
           showDivider ? 'opacity-100' : 'opacity-0'
         )}
       />
-      <TabIcon tab={tab} size={14} className="shrink-0" />
+      <TabIcon tab={tab} size={iconSize} className="shrink-0" />
       <span
-        className="min-w-0 flex-1 overflow-hidden whitespace-nowrap text-left font-normal text-xs leading-none"
+        className={cn(
+          'min-w-0 flex-1 overflow-hidden whitespace-nowrap text-left text-xs leading-none',
+          (isClosing ? closingWasActive : isActive) ? 'font-medium' : 'font-normal'
+        )}
         style={{
           maskImage: 'linear-gradient(to right, black 80%, transparent 100%)',
           WebkitMaskImage: 'linear-gradient(to right, black 80%, transparent 100%)'
@@ -583,27 +588,7 @@ export const AppShellTabBar = ({
 }: AppShellTabBarProps) => {
   const { t } = useTranslation()
   const isMacTransparentWindow = useMacTransparentWindow()
-  const tabTone = useMemo<TabToneProps>(
-    () =>
-      isMacTransparentWindow
-        ? {
-            activeClass:
-              'border border-black/8 bg-white/78 text-sidebar-foreground backdrop-blur-sm dark:border-0 dark:bg-white/10 dark:text-sidebar-foreground dark:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]',
-            // data-[menu-open=true] mirrors hover: TabRightClickMenu sets it while the
-            // tab's right-click menu is open, in both cherry and native menu modes.
-            hoverClass:
-              'text-muted-foreground hover:bg-black/6 hover:text-sidebar-foreground hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.28)] dark:hover:bg-white/6 dark:hover:text-sidebar-foreground dark:hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.03)] data-[menu-open=true]:bg-black/6 data-[menu-open=true]:text-sidebar-foreground data-[menu-open=true]:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.28)] dark:data-[menu-open=true]:bg-white/6 dark:data-[menu-open=true]:text-sidebar-foreground dark:data-[menu-open=true]:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.03)]',
-            closingClass: 'bg-accent text-accent-foreground'
-          }
-        : {
-            activeClass: 'bg-black/8 text-sidebar-foreground dark:bg-sidebar-accent dark:text-sidebar-foreground',
-            hoverClass:
-              'text-muted-foreground hover:bg-white hover:text-sidebar-foreground dark:hover:bg-white/10 dark:hover:text-sidebar-foreground data-[menu-open=true]:bg-white data-[menu-open=true]:text-sidebar-foreground dark:data-[menu-open=true]:bg-white/10 dark:data-[menu-open=true]:text-sidebar-foreground',
-            closingClass: 'bg-popover text-popover-foreground dark:bg-accent dark:text-accent-foreground'
-          },
-    [isMacTransparentWindow]
-  )
-
+  const hasLeadingWindowControls = useLeadingWindowControlsOverlay()
   // Chrome-style close-in-place: a pointer-initiated close freezes every normal
   // tab at the closed tab's width, so the next tab's X lands under the cursor for
   // repeated closing. Tabs re-flex once the mouse leaves the strip.
@@ -624,7 +609,6 @@ export const AppShellTabBar = ({
   const animationFrameIdsRef = useRef(new Set<number>())
   const closeTimersRef = useRef<number[]>([])
   const thawTimerRef = useRef<number | null>(null)
-  const stripRef = useRef<HTMLDivElement | null>(null)
   const stripPointerInsideRef = useRef(false)
   const thawAfterCollapseRef = useRef(false)
   const handleStripMouseLeaveRef = useRef<() => void>(() => undefined)
@@ -744,16 +728,26 @@ export const AppShellTabBar = ({
 
   // ─── Drag logic (extracted to useTabDrag) ──────────────────────────────────
 
-  const { tabBarRef, tabRefs, noTransition, getTranslateX, handlePointerDown, handleTabClick, isDragging, isGhost } =
-    useTabDrag({
-      pinnedTabs,
-      normalTabs,
-      normalReorderStartIndex,
-      canDetach: !!detachTab,
-      reorderTabs,
-      closeTab,
-      setActiveTab
-    })
+  const {
+    tabBarRef,
+    tabListRef: stripRef,
+    rightInsetRef,
+    tabRefs,
+    noTransition,
+    getTranslateX,
+    handlePointerDown,
+    handleTabClick,
+    isDragging,
+    isGhost
+  } = useTabDrag({
+    pinnedTabs,
+    normalTabs,
+    normalReorderStartIndex,
+    canDetach: !!detachTab,
+    reorderTabs,
+    closeTab,
+    setActiveTab
+  })
 
   const handleSelectTab = useCallback(
     (tab: Tab) => {
@@ -781,7 +775,7 @@ export const AppShellTabBar = ({
   // ─── Action handlers ────────────────────────────────────────────────────────
 
   const handleOpenLaunchpad = () => {
-    openTab('/app/launchpad', { title: t('title.launchpad'), forceNew: true })
+    openTab('/app/launchpad', { title: t('title.launchpad'), forceNew: true, position: 'end' })
   }
 
   // ─── Close-in-place freeze/thaw ─────────────────────────────────────────────
@@ -883,8 +877,9 @@ export const AppShellTabBar = ({
       <header
         ref={tabBarRef}
         data-ui="app.tab-bar"
+        style={isWin ? { minHeight: 'env(titlebar-area-height, 0px)' } : undefined}
         className={cn(
-          'relative flex h-11 w-full select-none items-center gap-2 [-webkit-app-region:drag]',
+          'shell-navigation relative flex h-11 w-full shrink-0 select-none items-center gap-2 [-webkit-app-region:drag]',
           isMacTransparentWindow ? 'bg-transparent' : 'bg-sidebar',
           'pl-0'
         )}>
@@ -893,8 +888,12 @@ export const AppShellTabBar = ({
           ref={stripRef}
           data-testid="app-shell-tab-strip"
           style={
-            isMac && !isFullscreen
-              ? { paddingLeft: isFocusedTab ? 'env(titlebar-area-x)' : MACOS_TAB_STRIP_TRAFFIC_LIGHT_RESERVE }
+            (isMac || hasLeadingWindowControls) && !isFullscreen
+              ? {
+                  paddingLeft: isFocusedTab
+                    ? 'calc(env(titlebar-area-x, 0px) + 2px)'
+                    : MACOS_TAB_STRIP_TRAFFIC_LIGHT_RESERVE
+                }
               : undefined
           }
           onMouseEnter={() => {
@@ -924,9 +923,9 @@ export const AppShellTabBar = ({
                     }>
                     <PinnedTabButton
                       tab={tab}
+                      iconSize={getTabIconSize(tab)}
                       isActive={tab.id === activeTabId}
                       onSelect={() => handleSelectTab(tab)}
-                      tone={tabTone}
                       drag={{
                         isDragging: isDragging(tab.id),
                         isGhost: isGhost(tab.id),
@@ -1022,6 +1021,7 @@ export const AppShellTabBar = ({
                 }>
                 <NormalTabButton
                   tab={tab}
+                  iconSize={getTabIconSize(tab)}
                   isActive={tab.id === activeTabId}
                   onSelect={() => handleSelectTab(tab)}
                   onClose={(freezeWidth) => {
@@ -1098,7 +1098,6 @@ export const AppShellTabBar = ({
                   showDivider={showDivider}
                   onMouseEnter={() => setHoveredTabId(tab.id)}
                   onMouseLeave={() => setHoveredTabId((current) => (current === tab.id ? null : current))}
-                  tone={tabTone}
                   drag={{
                     isDragging: isDragging(tab.id),
                     isGhost: isGhost(tab.id),
@@ -1123,6 +1122,7 @@ export const AppShellTabBar = ({
           {!isFocusedTab && (
             <Tooltip placement="bottom" content={t('title.launchpad')} delay={800}>
               <button
+                ref={rightInsetRef}
                 type="button"
                 data-launchpad-button
                 aria-label={t('title.launchpad')}

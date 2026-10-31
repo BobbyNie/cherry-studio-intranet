@@ -1,10 +1,11 @@
-import type * as CherryStudioUi from '@cherrystudio/ui'
-import type { McpServer } from '@shared/data/types/mcpServer'
-import type { McpServerLogEntry } from '@shared/types/mcp'
 import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+import type * as CherryStudioUi from '@cherrystudio/ui'
+import type { McpServer } from '@shared/data/types/mcpServer'
+import type { McpServerLogEntry } from '@shared/types/mcp'
 
 import McpSettings from '../McpSettings'
 import { formatMcpLogs } from '../utils'
@@ -38,7 +39,7 @@ vi.mock('@renderer/hooks/useMcpServer', async (importOriginal) => ({
 vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => mocks.navigate,
   useParams: () => ({ serverId: currentServer.id }),
-  useSearch: () => currentSearch
+  getRouteApi: () => ({ useSearch: () => currentSearch })
 }))
 
 vi.mock('@renderer/services/popup', () => ({
@@ -233,6 +234,17 @@ describe('McpSettings', () => {
 
     await user.click(screen.getByRole('button', { name: 'Copy logs' }))
     expect(clipboardWriteText).toHaveBeenCalledWith(formatMcpLogs([...logs, liveLog]))
+  })
+
+  it('places server instructions immediately after resources', () => {
+    currentSearch = {}
+    currentServer = { ...currentServer, isActive: true }
+    render(<McpSettings />)
+
+    const tabs = screen.getAllByRole('radio')
+    const resources = screen.getByRole('radio', { name: 'settings.mcp.tabs.resources' })
+    const instructions = screen.getByRole('radio', { name: 'settings.mcp.instructions.title' })
+    expect(tabs.indexOf(instructions)).toBe(tabs.indexOf(resources) + 1)
   })
 
   it('defers tools/prompts/resources fetches until the matching tab is first opened', async () => {

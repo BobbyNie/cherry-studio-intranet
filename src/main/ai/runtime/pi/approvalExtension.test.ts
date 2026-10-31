@@ -2,8 +2,10 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import type { AgentPermissionMode } from '@shared/data/api/schemas/agents'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { application } from '@application'
+import type { AgentPermissionMode } from '@shared/data/api/schemas/agents'
 
 import type { PiApprovalContext } from './approvalExtension'
 
@@ -24,6 +26,8 @@ let workspace: string
 let agentData: string
 let outside: string
 let skillRoot: string
+let userData: string
+let databaseFile: string
 
 beforeAll(() => {
   testRoot = mkdtempSync(join(tmpdir(), 'pi-approval-paths-'))
@@ -31,15 +35,19 @@ beforeAll(() => {
   agentData = join(testRoot, 'agent-data')
   outside = join(testRoot, 'outside')
   skillRoot = join(testRoot, 'skills', 'test-skill')
+  userData = join(testRoot, 'user data')
+  databaseFile = join(userData, 'Data', 'cherrystudio.sqlite')
   mkdirSync(workspace)
   mkdirSync(agentData)
   mkdirSync(outside)
   mkdirSync(skillRoot, { recursive: true })
+  mkdirSync(join(userData, 'Data'), { recursive: true })
   writeFileSync(join(workspace, 'inside.txt'), 'inside')
   writeFileSync(join(agentData, 'SOUL.md'), 'soul')
   writeFileSync(join(agentData, 'USER.md'), 'user')
   writeFileSync(join(outside, 'secret.txt'), 'outside')
   writeFileSync(join(skillRoot, 'SKILL.md'), 'skill')
+  writeFileSync(databaseFile, '')
   symlinkSync(outside, join(workspace, 'escape'), process.platform === 'win32' ? 'junction' : 'dir')
 })
 
@@ -52,11 +60,12 @@ function buildGate(
     agentDataPath: string
     additionalReadOnlyRoots: readonly string[]
     getPermissionMode: () => AgentPermissionMode | undefined
-    getInteractionState: () => { userResponse: 'stream' | 'message' | 'unavailable' }
+    getInteractionState: PiApprovalContext['getInteractionState']
     isDisabled: (toolName: string) => boolean
     autoApprovedTools: ReadonlySet<string>
     approvalRequiredTools: ReadonlySet<string>
     nonBypassableApprovalTools: ReadonlySet<string>
+    delegationTools: ReadonlySet<string>
   }> = {}
 ) {
   const emitted: any[] = []
@@ -68,11 +77,12 @@ function buildGate(
     additionalReadOnlyRoots: [],
     emit: (event) => emitted.push(event),
     getPermissionMode: () => 'default',
-    getInteractionState: () => ({ userResponse: 'stream' }),
+    getInteractionState: () => ({ currentTurn: 'interactive', userResponse: 'stream' }),
     isDisabled: () => false,
     autoApprovedTools: new Set(),
     approvalRequiredTools: new Set(),
     nonBypassableApprovalTools: new Set(),
+    delegationTools: new Set(),
     ...overrides
   }
   const factory = createPiApprovalExtension(context)
@@ -95,6 +105,17 @@ const flush = () => vi.waitFor(() => expect(toolApprovalRegistry.size()).toBeGre
 
 beforeEach(() => {
   vi.clearAllMocks()
+  vi.mocked(application.getPath).mockImplementation((key, filename) => {
+    const base =
+      key === 'app.userdata'
+        ? userData
+        : key === 'app.database.file'
+          ? databaseFile
+          : key === 'sys.home'
+            ? testRoot
+            : `/mock/${key}`
+    return filename ? join(base, filename) : base
+  })
   mocks.rtkRewrite.mockResolvedValue(null)
   toolApprovalRegistry.clear('test-reset')
 })
@@ -108,9 +129,7 @@ describe('createPiApprovalExtension — policy + approval gate', () => {
 
   it('auto-allows code mode dispatch without treating its arguments as a file path', async () => {
     const { handler, emitted } = buildGate()
-    await expect(
-      handler(toolEvent('tool_call', { name: 'mcp__server__lookup', params: {} }), extCtx)
-    ).resolves.toBeUndefined()
+    await expect(handler(toolEvent('codemode', { code: 'return 1' }), extCtx)).resolves.toBeUndefined()
     expect(emitted).toHaveLength(0)
   })
 
@@ -165,6 +184,21 @@ describe('createPiApprovalExtension — policy + approval gate', () => {
     await expect(pending).resolves.toEqual({ block: true, reason: 'not allowed' })
   })
 
+  it('attributes a reason the user supplied', async () => {
+    const { handler, emitted } = buildGate()
+    const pending = handler(toolEvent('bash', { command: 'ls' }), extCtx)
+    await flush()
+    toolApprovalRegistry.dispatch(emitted[0].request.approvalId, {
+      approved: false,
+      reason: 'not allowed',
+      reasonSource: 'user'
+    })
+    await expect(pending).resolves.toEqual({
+      block: true,
+      reason: expect.stringContaining('the user said:\nnot allowed')
+    })
+  })
+
   it('applies the edited input in place when approved with updatedInput', async () => {
     const { handler, emitted } = buildGate()
     const event = toolEvent('bash', { command: 'ls' })
@@ -196,6 +230,60 @@ describe('createPiApprovalExtension — policy + approval gate', () => {
     expect(disabled.emitted).toHaveLength(0)
   })
 
+  it.each(['default', 'acceptEdits', 'bypassPermissions', 'plan', 'auto'] as const)(
+    'blocks a native SQLite write before permission handling in %s',
+    async (mode) => {
+      const { handler, emitted } = buildGate({ getPermissionMode: () => mode })
+      await expect(handler(toolEvent('write', { path: databaseFile, content: 'x' }), extCtx)).resolves.toEqual({
+        block: true,
+        reason: expect.stringContaining('SQLite')
+      })
+      expect(emitted).toHaveLength(0)
+    }
+  )
+
+  it.each(['default', 'acceptEdits', 'bypassPermissions', 'plan', 'auto'] as const)(
+    'blocks Pi-native path spellings before permission handling in %s',
+    async (mode) => {
+      const { handler, emitted } = buildGate({
+        getPermissionMode: () => mode,
+        getInteractionState: () => ({ currentTurn: 'headless', userResponse: 'unavailable' })
+      })
+      const unicodeSpacePath = databaseFile.replace('user data', 'user\u00a0data')
+
+      for (const toolName of ['write', 'edit']) {
+        for (const protectedPath of [`@${databaseFile}`, unicodeSpacePath]) {
+          await expect(handler(toolEvent(toolName, { path: protectedPath }), extCtx)).resolves.toEqual({
+            block: true,
+            reason: expect.stringContaining('SQLite')
+          })
+        }
+      }
+      expect(emitted).toHaveLength(0)
+    }
+  )
+
+  it('blocks an interpreter inline reference to protected SQLite before bypass handling', async () => {
+    const { handler, emitted } = buildGate({ getPermissionMode: () => 'bypassPermissions' })
+    await expect(
+      handler(toolEvent('bash', { command: `node -e "require('better-sqlite3')('${databaseFile}')"` }), extCtx)
+    ).resolves.toEqual({
+      block: true,
+      reason: expect.stringContaining('SQLite')
+    })
+    expect(emitted).toHaveLength(0)
+  })
+
+  it('blocks native nested writes to protected SQLite', async () => {
+    const { handler, emitted } = buildGate({ getPermissionMode: () => 'bypassPermissions' })
+    const decision = await handler(
+      { ...toolEvent('write', { path: databaseFile }), parentToolCallId: 'codemode-parent' },
+      extCtx
+    )
+    expect(decision).toEqual({ block: true, reason: expect.stringContaining('SQLite') })
+    expect(emitted).toHaveLength(0)
+  })
+
   it('still blocks a global install under bypassPermissions — it protects the shared cross-agent environment', async () => {
     const { handler, emitted } = buildGate({ getPermissionMode: () => 'bypassPermissions' })
     await expect(handler(toolEvent('bash', { command: 'npm install -g cowsay' }), extCtx)).resolves.toMatchObject({
@@ -219,7 +307,7 @@ describe('createPiApprovalExtension — policy + approval gate', () => {
     const toolName = 'mcp__cherry-tools__kb_manage'
     const { handler, emitted } = buildGate({
       getPermissionMode: () => 'bypassPermissions',
-      getInteractionState: () => ({ userResponse: 'unavailable' }),
+      getInteractionState: () => ({ currentTurn: 'headless', userResponse: 'unavailable' }),
       approvalRequiredTools: new Set([toolName])
     })
 
@@ -228,40 +316,62 @@ describe('createPiApprovalExtension — policy + approval gate', () => {
     expect(toolApprovalRegistry.size()).toBe(0)
   })
 
-  it('still requests live approval for a non-bypassable delegation tool under bypassPermissions', async () => {
-    const toolName = 'mcp__cherry-tools__session_send'
-    const { handler, emitted } = buildGate({
-      getPermissionMode: () => 'bypassPermissions',
-      approvalRequiredTools: new Set([toolName]),
-      nonBypassableApprovalTools: new Set([toolName])
+  describe.each(['session_create', 'session_send'])('delegation: %s', (name) => {
+    const toolName = `mcp__cherry-tools__${name}`
+    const delegationTools = new Set([toolName])
+
+    it.each(['auto', 'bypassPermissions'] as const)('allows repeated and nested calls in %s', async (mode) => {
+      const { handler, emitted, authorizeTool } = buildGate({ delegationTools, getPermissionMode: () => mode })
+      for (let call = 0; call < 2; call++) {
+        await expect(handler(toolEvent(toolName, {}), extCtx)).resolves.toBeUndefined()
+      }
+      await expect(authorizeTool({ toolName, toolCallId: 'nested-delegation', input: {} })).resolves.toBeUndefined()
+      expect(emitted).toHaveLength(0)
+      expect(toolApprovalRegistry.size()).toBe(0)
     })
 
-    const pending = handler(toolEvent(toolName, {}), extCtx)
-    await flush()
-    expect(emitted).toHaveLength(1)
-    toolApprovalRegistry.dispatch(emitted[0].request.approvalId, { approved: false })
-    await expect(pending).resolves.toMatchObject({ block: true })
-  })
-
-  it('blocks a non-bypassable delegation tool headlessly under bypassPermissions', async () => {
-    const toolName = 'mcp__cherry-tools__session_create'
-    const { handler, emitted } = buildGate({
-      getPermissionMode: () => 'bypassPermissions',
-      getInteractionState: () => ({ userResponse: 'unavailable' }),
-      approvalRequiredTools: new Set([toolName]),
-      nonBypassableApprovalTools: new Set([toolName])
+    it.each(['default', 'acceptEdits'] as const)('requires a decision in %s', async (mode) => {
+      const { handler, emitted } = buildGate({ delegationTools, getPermissionMode: () => mode })
+      for (const approved of [true, false]) {
+        const pending = handler(toolEvent(toolName, {}), extCtx)
+        await flush()
+        toolApprovalRegistry.dispatch(emitted.at(-1).request.approvalId, { approved })
+        if (approved) await expect(pending).resolves.toBeUndefined()
+        else await expect(pending).resolves.toMatchObject({ block: true })
+      }
+      expect(emitted).toHaveLength(2)
     })
 
-    await expect(handler(toolEvent(toolName, {}), extCtx)).resolves.toEqual({
-      block: true,
-      reason: 'This tool always requires user approval and cannot run unattended. Retry interactively.'
-    })
-    expect(emitted).toHaveLength(0)
+    it.each(['default', 'acceptEdits', 'auto', 'bypassPermissions'] as const)(
+      'keeps delegation boundaries in %s',
+      async (mode) => {
+        const { handler, emitted } = buildGate({
+          delegationTools,
+          getPermissionMode: () => mode,
+          isDisabled: () => true
+        })
+        await expect(handler(toolEvent(toolName, {}), extCtx)).resolves.toMatchObject({ block: true })
+        expect(emitted).toHaveLength(0)
+        for (const interaction of [
+          { currentTurn: 'headless', userResponse: 'unavailable' },
+          { currentTurn: 'headless', userResponse: 'stream' },
+          { currentTurn: 'interactive', userResponse: 'unavailable' }
+        ] as const) {
+          const gate = buildGate({
+            delegationTools,
+            getPermissionMode: () => mode,
+            getInteractionState: () => interaction
+          })
+          await expect(gate.handler(toolEvent(toolName, {}), extCtx)).resolves.toMatchObject({ block: true })
+          expect(gate.emitted).toHaveLength(0)
+        }
+      }
+    )
   })
 
   it('fails closed immediately when an approval-required tool has no responder', async () => {
     const { handler, emitted } = buildGate({
-      getInteractionState: () => ({ userResponse: 'unavailable' })
+      getInteractionState: () => ({ currentTurn: 'headless', userResponse: 'unavailable' })
     })
 
     await expect(handler(toolEvent('bash', { command: 'ls' }), extCtx)).resolves.toMatchObject({
@@ -275,7 +385,7 @@ describe('createPiApprovalExtension — policy + approval gate', () => {
   it('does not suggest bypass for an always-prompt tool in an unattended turn', async () => {
     const toolName = 'mcp__cherry-tools__kb_manage'
     const { handler, emitted } = buildGate({
-      getInteractionState: () => ({ userResponse: 'unavailable' }),
+      getInteractionState: () => ({ currentTurn: 'headless', userResponse: 'unavailable' }),
       approvalRequiredTools: new Set([toolName])
     })
 
@@ -288,7 +398,9 @@ describe('createPiApprovalExtension — policy + approval gate', () => {
   })
 
   it('marks an out-of-stream approval for message presentation', async () => {
-    const { handler, emitted } = buildGate({ getInteractionState: () => ({ userResponse: 'message' }) })
+    const { handler, emitted } = buildGate({
+      getInteractionState: () => ({ currentTurn: 'interactive', userResponse: 'message' })
+    })
     const pending = handler(toolEvent('bash', { command: 'ls' }), extCtx)
     await flush()
 
@@ -336,6 +448,15 @@ describe('createPiApprovalExtension — policy + approval gate', () => {
       await flush()
       expect(emitted).toHaveLength(1)
       expect(emitted[0].request).toMatchObject({ toolName: 'bash', input: { command } })
+    })
+
+    it('asks before running a destructive command that rtk rewrote', async () => {
+      mocks.rtkRewrite.mockResolvedValueOnce('rtk git push --force')
+      const { handler, emitted } = buildAutoGate()
+      void handler(toolEvent('bash', { command: 'git push --force' }), extCtx)
+      await flush()
+      expect(emitted).toHaveLength(1)
+      expect(emitted[0].request).toMatchObject({ toolName: 'bash', input: { command: 'rtk git push --force' } })
     })
 
     it('asks before writing outside the workspace', async () => {
@@ -553,4 +674,20 @@ describe('createPiApprovalExtension — policy + approval gate', () => {
       expect(emitted[0].type).toBe('tool-approval-request')
     })
   })
+})
+
+describe('Browser control permission', () => {
+  it.each(['default', 'bypassPermissions'] as const)(
+    'rechecks the persistent browser grant in %s mode',
+    async (mode) => {
+      const pref = application.get('PreferenceService')
+      await pref.set('app.browser.agent_control.enabled', true)
+      const { handler, emitted } = buildGate({ getPermissionMode: () => mode })
+      const call = () => handler(toolEvent('mcp__browser__click', {}), extCtx)
+      await expect(call()).resolves.toBeUndefined()
+      expect(emitted).toHaveLength(0)
+      await pref.set('app.browser.agent_control.enabled', false)
+      await expect(call()).resolves.toMatchObject({ block: true })
+    }
+  )
 })

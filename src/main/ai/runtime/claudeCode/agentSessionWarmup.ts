@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 
 import type { Options } from '@anthropic-ai/claude-agent-sdk'
+
 import { application } from '@application'
-import { agentChannelService } from '@data/services/AgentChannelService'
 import { agentService } from '@data/services/AgentService'
 import { agentSessionMessageService } from '@data/services/AgentSessionMessageService'
 import { agentSessionService } from '@data/services/AgentSessionService'
@@ -12,13 +12,22 @@ import { modelService } from '@data/services/ModelService'
 import { projectRuntimeReasoning, providerRegistryService } from '@data/services/ProviderRegistryService'
 import { providerService } from '@data/services/ProviderService'
 import { loggerService } from '@logger'
-import { CHERRY_FAST_MODE_HEADER, CHERRY_INTERNAL_REQUEST_TOKEN_HEADER } from '@main/ai/constants'
+import { CHERRY_FAST_MODE_HEADER, DEFAULT_TIMEOUT } from '@main/ai/constants'
+import {
+  type AgentNotificationContext,
+  resolveAgentNotificationContext,
+  resolveLinkedNotifyChannel
+} from '@main/ai/runtime/agentMcpServers'
+import { getEffectiveAgentLanguage } from '@main/ai/utils/agentLanguage'
 import { resolveKnowledgeBaseScope } from '@main/ai/utils/knowledgeScope'
 import { encodeReasoningInvocation, resolveReasoningInvocation } from '@main/ai/utils/reasoningSerializers'
-import { createAiUsagePricingSnapshot } from '@main/ai/utils/usageCapture'
-import { getAppLanguage } from '@main/i18n'
+import { createAiUsageCaptureContext } from '@main/ai/utils/usageCapture'
+import {
+  createAgentProxyEnvironmentFingerprint,
+  isAgentProxyEnvironmentKey,
+  mergeAgentLoopbackProxyBypass
+} from '@main/services/proxy/agentProxyEnvironment'
 import { getProxyEnvironment } from '@main/services/proxy/proxyEnv'
-import { defaultAppHeaders } from '@main/utils/http'
 import type { AgentEntity } from '@shared/data/api/schemas/agents'
 import type { AgentSessionEntity } from '@shared/data/api/schemas/agentSessions'
 import type { McpServer } from '@shared/data/types/mcpServer'
@@ -28,7 +37,7 @@ import type { Provider } from '@shared/data/types/provider'
 import type { ReasoningEffortOption } from '@shared/types/aiSdk'
 import { formatApiHost, withoutTrailingApiVersion } from '@shared/utils/api'
 import { formatGatewayModelId } from '@shared/utils/apiGateway'
-import { supportsDynamicallyLoadedTools } from '@shared/utils/model'
+import { isVisionModel, supportsDynamicallyLoadedTools } from '@shared/utils/model'
 import {
   isExternalCliProvider,
   isOllamaProvider,
@@ -37,14 +46,9 @@ import {
 } from '@shared/utils/provider'
 
 import { resolveEffectiveEndpoint } from '../../provider/endpoint'
-import { getExtraHeaders } from '../../utils/provider'
-import { gatewayStateTag, resolveApiGatewayRuntime } from '../agentApiGateway'
+import { getExtraHeaders, getProviderAppHeaders } from '../../utils/provider'
+import { gatewayCredentialsFingerprint, requiresAgentGateway, resolveApiGatewayRuntime } from '../agentApiGateway'
 import type { AgentSessionUsageCapture } from '../types'
-import {
-  createAgentProxyEnvironmentFingerprint,
-  isAgentProxyEnvironmentKey,
-  mergeAgentLoopbackProxyBypass
-} from './agentProxyEnvironment'
 import type { WarmQueryRequest } from './ClaudeCodeWarmQueryManager'
 import { isAnthropicOfficialHost, with1mSuffix } from './contextWindowSuffix'
 import { createClaudeCodeQueryOptions } from './queryOptions'
@@ -74,6 +78,16 @@ interface RuntimeModelRef {
   model?: Model
 }
 
+/** Why one model slot cannot take the direct branch — mirrors the gateway predicate. */
+type GatewayDegradeReason = 'agent-gateway-provider' | 'cross-provider' | 'non-anthropic-endpoint'
+
+interface GatewayDegradedSlot {
+  slot: 'sonnet' | 'haiku'
+  providerId: string
+  modelId: string
+  reasons: GatewayDegradeReason[]
+}
+
 interface ClaudeCodeRouteFacts {
   branch: 'external-cli' | 'gateway' | 'direct'
   baseUrl?: string
@@ -98,11 +112,17 @@ interface ClaudeCodeRouteFacts {
   usageModels: Extract<AgentSessionUsageCapture, { owner: 'agent-sdk' }>['frozenModels']
 }
 
+/** Route facts plus gateway-only observability that must never enter the rebuild signature. */
+interface DerivedRouteFacts {
+  facts: ClaudeCodeRouteFacts
+  /** Background slots that pulled a direct-eligible primary onto the gateway; absent otherwise. */
+  gatewayDegradedBy?: GatewayDegradedSlot[]
+}
+
 interface ClaudeCodeRuntimeRoute extends ClaudeCodeRouteFacts {
   apiKey?: string
   customHeaders?: string | Readonly<Record<string, string>>
   usageCapture: AgentSessionUsageCapture
-  internalRequestToken?: string
 }
 
 /** The gateway is local even when it binds a non-default loopback address such as 127.0.0.2. */
@@ -120,10 +140,11 @@ interface ConnectionMaterializationFacts {
   route: ClaudeCodeRouteFacts
   mcp: unknown[]
   skills: string[]
-  linkedChannelId: string | null
+  notificationContext: AgentNotificationContext
   contextWindow: number | null
   maxOutputTokens: number | null
   proxyEnvironmentFingerprint: string
+  effectiveLanguage?: string | null
 }
 
 /**
@@ -132,6 +153,7 @@ interface ConnectionMaterializationFacts {
  * within the set is invisible; editing either input changes the fingerprint). Gateway routes hash
  * the stable per-install gateway key. External-cli routes have no key (subscription login) — constant.
  */
+
 function fingerprintCredentials(material: string[]): string {
   return createHash('sha256')
     .update(JSON.stringify([...material].sort()))
@@ -181,15 +203,23 @@ function buildUsageModels(
   const byModelId = new Map<
     string,
     {
+      apiModelId: string
       modelName: string | null
-      pricingSnapshot: ReturnType<typeof createAiUsagePricingSnapshot>
+      pricingSnapshot: ReturnType<typeof createAiUsageCaptureContext>['pricingSnapshot']
       aliases: Set<string>
     }
   >()
   for (const { sdkModelId, ref } of entries) {
     const current = byModelId.get(ref.modelId) ?? {
+      apiModelId: ref.apiModelId,
       modelName: ref.model?.name ?? ref.modelId,
-      pricingSnapshot: createAiUsagePricingSnapshot(ref.model?.pricing),
+      pricingSnapshot: createAiUsageCaptureContext({
+        providerId: ref.providerId,
+        modelId: ref.modelId,
+        pricing: ref.model?.pricing,
+        billing: ref.provider?.settings?.billing,
+        invocationStartedAt: null
+      }).pricingSnapshot,
       aliases: new Set<string>()
     }
     current.aliases.add(sdkModelId)
@@ -199,6 +229,7 @@ function buildUsageModels(
   }
   return [...byModelId].map(([modelId, snapshot]) => ({
     modelId,
+    apiModelId: snapshot.apiModelId,
     modelName: snapshot.modelName,
     pricingSnapshot: snapshot.pricingSnapshot,
     aliases: [...snapshot.aliases]
@@ -304,7 +335,8 @@ export async function deriveConnectionConfig(
         connectionModelId ?? agent.model,
         reasoningEffort,
         fastMode,
-        selectedKnowledgeBaseIds
+        selectedKnowledgeBaseIds,
+        undefined
       )
     }
   } catch (error) {
@@ -364,12 +396,10 @@ async function deriveConnectionConfigFromSnapshot(
       baseUrl,
       pinSubModelsToPrimary ? undefined : agent.planModel,
       pinSubModelsToPrimary ? undefined : agent.smallModel
-    )
+    ).facts
   }
   const skills = materialized?.skills ?? (await buildSkillWhitelist(agent, cwd))
-  const linkedChannelId = materialized
-    ? materialized.linkedChannelId
-    : (agentChannelService.findBySessionId(session.id)?.id ?? null)
+  const notificationContext = materialized?.notificationContext ?? resolveAgentNotificationContext(session.id, agent.id)
   const proxyEnvironmentFingerprint =
     materialized?.proxyEnvironmentFingerprint ?? (await deriveAgentProxyEnvironmentFingerprint(agent, routeFacts))
   const rebuildFacts = {
@@ -380,12 +410,19 @@ async function deriveConnectionConfigFromSnapshot(
     fastMode: effectiveFastMode,
     route: buildRebuildRouteFacts(routeFacts),
     cwd,
-    language: getAppLanguage(),
+    // Rebuild fact: language change invalidates the warm connection so the new
+    // language instruction is baked into the next prompt and prompt cache. This
+    // trades cache preservation for correctness — first turn after change pays
+    // full input-token cost until the new prefix is cached.
+    language:
+      materialized?.effectiveLanguage !== undefined ? materialized.effectiveLanguage : getEffectiveAgentLanguage(agent),
     instructions: agent.instructions ?? null,
     // Persistent variable inputs rebuild the connection. Date/time variables intentionally remain
     // connection snapshots instead of invalidating this signature every turn.
     promptUserName: application.get('PreferenceService').get('app.user.name') || 'Unknown Username',
     promptModelName: agent.modelName || null,
+    browserEnabled: application.get('PreferenceService').get('app.browser.agent_control.enabled'),
+    computerUseEnabled: application.get('PreferenceService').get('app.computer_use.agent_control.enabled'),
     builtinRole: agent.configuration?.builtin_role ?? null,
     bootstrapCompleted: agent.configuration?.bootstrap_completed ?? null,
     skills: [...skills].sort(),
@@ -396,7 +433,7 @@ async function deriveConnectionConfigFromSnapshot(
     disabledTools: [...(agent.disabledTools ?? [])].sort(),
     knowledgeBaseIds: resolveKnowledgeBaseScope(agent.knowledgeBaseIds, selectedKnowledgeBaseIds),
     mcp: materialized?.mcp ?? deriveMcpDefinitionFacts(agent.mcps),
-    linkedChannelId
+    notificationContext
   }
   const rebuildFactFingerprints = Object.fromEntries(
     Object.entries(rebuildFacts).map(([name, value]) => [
@@ -420,7 +457,7 @@ async function deriveConnectionConfigFromSnapshot(
   }
 }
 
-/** DB-definition facts for each referenced MCP server (read-only rows; no client connections). */
+/** Server definitions and connected metadata; never starts client connections. */
 function deriveMcpDefinitionFacts(mcpIds: string[] | null | undefined, snapshots?: McpServerSnapshotMap): unknown[] {
   return [...(mcpIds ?? [])].sort().map((mcpId) => {
     const server = snapshots ? snapshots.get(mcpId) : mcpServerService.findByIdOrName(mcpId)
@@ -429,6 +466,7 @@ function deriveMcpDefinitionFacts(mcpIds: string[] | null | undefined, snapshots
       mcpId,
       id: server.id,
       name: server.name,
+      instructions: application.get('McpRuntimeService').getConnectedServerInstructions(server.id) ?? null,
       type: server.type,
       command: server.command ?? null,
       args: server.args ?? null,
@@ -466,7 +504,8 @@ export async function buildClaudeCodeQueryRequestForAgentSession(
 
   const agent = agentService.getAgent(session.agentId)
   if (!agent?.model) return undefined
-  const linkedChannelSnapshot = agentChannelService.findBySessionId(session.id)
+  const linkedChannelSnapshot = resolveLinkedNotifyChannel(session.id, agent.id)
+  const notificationContext = resolveAgentNotificationContext(session.id, agent.id, linkedChannelSnapshot)
   const mcpServerSnapshots = captureMcpServerSnapshots(agent.mcps)
 
   const uniqueModelId = connectionModelId ?? agent.model
@@ -508,6 +547,7 @@ export async function buildClaudeCodeQueryRequestForAgentSession(
   )
   const resumeSessionId =
     effectiveResume ?? agentSessionMessageService.getLastRuntimeResumeToken(session.id) ?? undefined
+  const effectiveLanguage = getEffectiveAgentLanguage(agent)
   const settings = mergeRuntimeSettings(
     await buildClaudeCodeSessionSettings(
       session,
@@ -518,9 +558,12 @@ export async function buildClaudeCodeQueryRequestForAgentSession(
         lastAgentSessionId: resumeSessionId,
         mcpServerSnapshots,
         linkedChannelSnapshot,
+        notificationContext,
         knowledgeBaseIds: selectedKnowledgeBaseIds,
+        supportsImages: Array.isArray(model.capabilities) && isVisionModel(model),
         thinkingOptions,
-        fastMode: fastModeTransport === 'claude-code'
+        fastMode: fastModeTransport === 'claude-code',
+        effectiveLanguage
       },
       agent
     ),
@@ -541,12 +584,13 @@ export async function buildClaudeCodeQueryRequestForAgentSession(
       route: toConnectionRouteFacts(route),
       mcp: deriveMcpDefinitionFacts(agent.mcps, mcpServerSnapshots),
       skills: settings.skills ?? [],
-      linkedChannelId: linkedChannelSnapshot?.id ?? null,
+      notificationContext,
       contextWindow: contextWindow ?? null,
       maxOutputTokens: maxOutputTokens ?? null,
       proxyEnvironmentFingerprint: createAgentProxyEnvironmentFingerprint(settings.env ?? {}, {
         additionalBypassRule: gatewayBypassRule(route)
-      })
+      }),
+      effectiveLanguage
     }
   )
   const sdkModelId = route.modelIds.primary
@@ -565,6 +609,7 @@ export async function buildClaudeCodeQueryRequestForAgentSession(
     key: settings.warmQueryKey ?? session.id,
     options,
     initializeTimeoutMs: settings.warmQueryInitializeTimeoutMs,
+    notificationContext,
     credentialsFingerprint: route.credentialsFingerprint,
     knowledgeBaseIds: resolveKnowledgeBaseScope(agent.knowledgeBaseIds, selectedKnowledgeBaseIds),
     settings,
@@ -621,7 +666,7 @@ function deriveRouteFacts(
   primaryBaseUrl: string,
   planModel: UniqueModelId | null | undefined,
   smallModel: UniqueModelId | null | undefined
-): ClaudeCodeRouteFacts {
+): DerivedRouteFacts {
   const primaryRef: RuntimeModelRef = {
     providerId: primaryProvider.id,
     modelId: primaryModelId,
@@ -637,7 +682,6 @@ function deriveRouteFacts(
   // model (consistent env values, no spurious gateway switch when the edit points at another provider).
   const sonnetRef = resolveRuntimeModelRef(planModel, primaryRef)
   const haikuRef = resolveRuntimeModelRef(smallModel, primaryRef)
-  const modelRefs = [primaryRef, opusRef, sonnetRef, haikuRef]
 
   // ToolSearch is gated on the *primary* model only: it is the only one that can emit ToolSearch
   // calls, and every dynamically-loaded tool declaration lands in the shared conversation the
@@ -668,47 +712,65 @@ function deriveRouteFacts(
       haiku: externalRefs.haiku.apiModelId
     }
     return {
-      branch: 'external-cli',
-      credentialsFingerprint: 'external-cli',
-      toolSearchCompatible,
-      modelIds,
-      usageModels: buildUsageModels([
-        { sdkModelId: modelIds.primary, ref: externalRefs.primary },
-        { sdkModelId: modelIds.opus, ref: externalRefs.opus },
-        { sdkModelId: modelIds.sonnet, ref: externalRefs.sonnet },
-        { sdkModelId: modelIds.haiku, ref: externalRefs.haiku }
-      ])
+      facts: {
+        branch: 'external-cli',
+        credentialsFingerprint: 'external-cli',
+        toolSearchCompatible,
+        modelIds,
+        usageModels: buildUsageModels([
+          { sdkModelId: modelIds.primary, ref: externalRefs.primary },
+          { sdkModelId: modelIds.opus, ref: externalRefs.opus },
+          { sdkModelId: modelIds.sonnet, ref: externalRefs.sonnet },
+          { sdkModelId: modelIds.haiku, ref: externalRefs.haiku }
+        ])
+      }
     }
   }
 
-  const shouldUseGateway = modelRefs.some(
-    (ref) => ref.providerId !== primaryProvider.id || !usesAnthropicMessagesEndpoint(ref)
-  )
+  const gatewayReasons = (ref: RuntimeModelRef): GatewayDegradeReason[] => {
+    const reasons: GatewayDegradeReason[] = []
+    if (requiresAgentGateway(ref.providerId)) reasons.push('agent-gateway-provider')
+    if (ref.providerId !== primaryProvider.id) reasons.push('cross-provider')
+    if (!usesAnthropicMessagesEndpoint(ref)) reasons.push('non-anthropic-endpoint')
+    return reasons
+  }
+  const primaryReasons = gatewayReasons(primaryRef)
+  // A sub-model pinned to `primaryRef` (unset, or a captured turn) adds no reason of its own.
+  const sonnetReasons = sonnetRef === primaryRef ? [] : gatewayReasons(sonnetRef)
+  const haikuReasons = haikuRef === primaryRef ? [] : gatewayReasons(haikuRef)
+  const shouldUseGateway = primaryReasons.length > 0 || sonnetReasons.length > 0 || haikuReasons.length > 0
 
   if (shouldUseGateway) {
-    const apiGatewayService = application.get('ApiGatewayService')
-    const config = apiGatewayService.getCurrentConfig()
-    const host = config.host || '127.0.0.1'
-    const port = config.port || 23333
-    // Fingerprint the persisted gateway key WITHOUT `ensureValidApiKey` (which would generate and
-    // persist one). Before the gateway's first activation the preference is empty — the signature
-    // changes once when the key is generated, costing a single extra rebuild. Accepted.
-    const gatewayKey = application.get('PreferenceService').get('feature.api_gateway.api_key')
+    const degradedSlot = (
+      slot: GatewayDegradedSlot['slot'],
+      ref: RuntimeModelRef,
+      reasons: GatewayDegradeReason[]
+    ): GatewayDegradedSlot => ({ slot, providerId: ref.providerId, modelId: ref.modelId, reasons })
+    const slotModelId = (ref: RuntimeModelRef) =>
+      toGatewayModelId(ref, isFirstPartyAnthropicSlot(ref, primaryRef, primaryBaseUrl))
     return {
-      branch: 'gateway',
-      baseUrl: `http://${host}:${port}`,
-      credentialsFingerprint: fingerprintCredentials([
-        typeof gatewayKey === 'string' ? gatewayKey : '',
-        gatewayStateTag(config.enabled, apiGatewayService.isRunning())
-      ]),
-      toolSearchCompatible,
-      modelIds: {
-        primary: toGatewayModelId(primaryRef),
-        opus: toGatewayModelId(opusRef),
-        sonnet: toGatewayModelId(sonnetRef),
-        haiku: toGatewayModelId(haikuRef)
-      },
-      usageModels: []
+      // A direct-eligible primary pushed onto the gateway by a background slot is user-visible
+      // degradation; when the primary itself needs the gateway this is the expected route.
+      gatewayDegradedBy:
+        primaryReasons.length > 0
+          ? undefined
+          : [
+              ...(sonnetReasons.length ? [degradedSlot('sonnet', sonnetRef, sonnetReasons)] : []),
+              ...(haikuReasons.length ? [degradedSlot('haiku', haikuRef, haikuReasons)] : [])
+            ],
+      facts: {
+        branch: 'gateway',
+        baseUrl: application.get('ApiGatewayService').getInternalGatewayOrigin(),
+        credentialsFingerprint: gatewayCredentialsFingerprint(),
+        toolSearchCompatible,
+        modelIds: {
+          primary: slotModelId(primaryRef),
+          opus: slotModelId(opusRef),
+          sonnet: slotModelId(sonnetRef),
+          haiku: slotModelId(haikuRef)
+        },
+        usageModels: []
+      }
     }
   }
 
@@ -717,7 +779,10 @@ function deriveRouteFacts(
   // that rotate onto different keys still sign identically. Include request headers because they
   // are also fixed at subprocess spawn; editing either input invalidates warm reuse.
   const enabledKeys = providerService.getApiKeys(primaryProvider.id, { enabled: true }).map((entry) => entry.key)
-  const customHeaders = mergeAnthropicCustomHeaders(defaultAppHeaders(), getExtraHeaders(primaryProvider))
+  const customHeaders = mergeAnthropicCustomHeaders(
+    getProviderAppHeaders(primaryProvider),
+    getExtraHeaders(primaryProvider)
+  )
   // Every slot resolves to the same `anthropicBaseUrl`, so one host check gates them all. Decide
   // first-party by resolved host, NOT preset origin: a provider copied from the Anthropic preset but
   // repointed at a custom 1M proxy is not first-party and must still get the `[1m]` suffix.
@@ -729,20 +794,22 @@ function deriveRouteFacts(
     haiku: with1mSuffix(haikuRef.apiModelId, haikuRef.contextWindow, isAnthropicNative)
   }
   return {
-    branch: 'direct',
-    baseUrl: anthropicBaseUrl,
-    credentialsFingerprint: fingerprintCredentials([
-      ...enabledKeys.map((key) => `api-key:${key}`),
-      ...(customHeaders ? [`custom-headers:${customHeaders}`] : [])
-    ]),
-    toolSearchCompatible,
-    modelIds,
-    usageModels: buildUsageModels([
-      { sdkModelId: modelIds.primary, ref: primaryRef },
-      { sdkModelId: modelIds.opus, ref: opusRef },
-      { sdkModelId: modelIds.sonnet, ref: sonnetRef },
-      { sdkModelId: modelIds.haiku, ref: haikuRef }
-    ])
+    facts: {
+      branch: 'direct',
+      baseUrl: anthropicBaseUrl,
+      credentialsFingerprint: fingerprintCredentials([
+        ...enabledKeys.map((key) => `api-key:${key}`),
+        ...(customHeaders ? [`custom-headers:${customHeaders}`] : [])
+      ]),
+      toolSearchCompatible,
+      modelIds,
+      usageModels: buildUsageModels([
+        { sdkModelId: modelIds.primary, ref: primaryRef },
+        { sdkModelId: modelIds.opus, ref: opusRef },
+        { sdkModelId: modelIds.sonnet, ref: sonnetRef },
+        { sdkModelId: modelIds.haiku, ref: haikuRef }
+      ])
+    }
   }
 }
 
@@ -757,7 +824,22 @@ async function resolveClaudeCodeRuntimeRoute(
   smallModel: UniqueModelId | null | undefined,
   source: SourceSnapshot
 ): Promise<ClaudeCodeRuntimeRoute> {
-  const facts = deriveRouteFacts(primaryProvider, primaryModel, primaryModelId, primaryBaseUrl, planModel, smallModel)
+  const { facts, gatewayDegradedBy } = deriveRouteFacts(
+    primaryProvider,
+    primaryModel,
+    primaryModelId,
+    primaryBaseUrl,
+    planModel,
+    smallModel
+  )
+  if (gatewayDegradedBy?.length) {
+    logger.warn('Claude Code route degraded to the internal gateway by a background model slot', {
+      sessionId,
+      primaryProviderId: primaryProvider.id,
+      primaryModelId,
+      slots: gatewayDegradedBy
+    })
+  }
 
   switch (facts.branch) {
     case 'external-cli':
@@ -780,18 +862,28 @@ async function resolveClaudeCodeRuntimeRoute(
         apiKey: gateway.apiKey,
         customHeaders: gateway.usageHeaders,
         usageCapture: { owner: 'provider-calls' },
-        internalRequestToken: gateway.internalRequestToken,
-        credentialsFingerprint: fingerprintCredentials([gateway.apiKey, gateway.stateTag])
+        credentialsFingerprint: gatewayCredentialsFingerprint()
       }
     }
     case 'direct': {
       const resolvedApiKey = providerService.resolveApiKey(primaryProvider.id)
+      // Keyless local servers (registry authOptional) carry no credential; the
+      // SDK still needs a non-empty token. Ollama-endpoint custom providers
+      // keep their established stand-in.
       const runtimeApiKey =
-        resolvedApiKey.value || (isOllamaProvider(primaryProvider) ? OLLAMA_PLACEHOLDER_AUTH_TOKEN : '')
+        resolvedApiKey.value ||
+        (primaryProvider.authOptional === true
+          ? (primaryProvider.presetProviderId ?? primaryProvider.id)
+          : isOllamaProvider(primaryProvider)
+            ? OLLAMA_PLACEHOLDER_AUTH_TOKEN
+            : '')
       return {
         ...facts,
         apiKey: runtimeApiKey,
-        customHeaders: mergeAnthropicCustomHeaders(defaultAppHeaders(), getExtraHeaders(primaryProvider)),
+        customHeaders: mergeAnthropicCustomHeaders(
+          getProviderAppHeaders(primaryProvider),
+          getExtraHeaders(primaryProvider)
+        ),
         usageCapture: {
           owner: 'agent-sdk',
           credentialReceipt: resolvedApiKey.apiKeySelection,
@@ -867,8 +959,23 @@ function usesAnthropicMessagesEndpoint(ref: RuntimeModelRef): boolean {
   )
 }
 
-function toGatewayModelId(ref: RuntimeModelRef): string {
-  return formatGatewayModelId(ref.providerId, ref.apiModelId)
+/**
+ * Gateway-slotted id. Anthropic-dialect slots keep the direct branch's `[1m]` marker, which raises
+ * the CLI's local budget; the CLI strips it before egress and the gateway tolerates a stray marker.
+ */
+function toGatewayModelId(ref: RuntimeModelRef, isAnthropicNative: boolean): string {
+  const apiModelId = usesAnthropicMessagesEndpoint(ref)
+    ? with1mSuffix(ref.apiModelId, ref.contextWindow, isAnthropicNative)
+    : ref.apiModelId
+  return formatGatewayModelId(ref.providerId, apiModelId)
+}
+
+/** Per-slot first-party check: each gateway slot resolves its own provider, unlike the direct branch. */
+function isFirstPartyAnthropicSlot(ref: RuntimeModelRef, primaryRef: RuntimeModelRef, primaryBaseUrl: string): boolean {
+  const provider = ref.provider
+  if (!provider) return false
+  const baseUrl = resolveAnthropicBaseUrl(provider, ref === primaryRef ? primaryBaseUrl : '')
+  return Boolean(baseUrl) && isAnthropicOfficialHost(baseUrl)
 }
 
 function resolveAnthropicBaseUrl(provider: Provider, baseUrl: string) {
@@ -884,8 +991,8 @@ function mergeRuntimeSettings(
   fastModeTransport?: NonNullable<Provider['fastMode']>['transport']
 ): ClaudeCodeSettings {
   const fastModeHeaders =
-    route.branch === 'gateway' && fastModeTransport === 'openai-priority' && route.internalRequestToken
-      ? `${CHERRY_FAST_MODE_HEADER}: true\n${CHERRY_INTERNAL_REQUEST_TOKEN_HEADER}: ${route.internalRequestToken}`
+    route.branch === 'gateway' && fastModeTransport === 'openai-priority'
+      ? `${CHERRY_FAST_MODE_HEADER}: true`
       : undefined
   const customHeaders = mergeAnthropicCustomHeaders(
     settings.env?.ANTHROPIC_CUSTOM_HEADERS,
@@ -895,6 +1002,13 @@ function mergeRuntimeSettings(
   const env = mergeAgentLoopbackProxyBypass(
     {
       ...settings.env,
+      ...(route.branch === 'gateway'
+        ? {
+            API_TIMEOUT_MS: settings.env?.API_TIMEOUT_MS ?? String(DEFAULT_TIMEOUT),
+            API_FORCE_IDLE_TIMEOUT: settings.env?.API_FORCE_IDLE_TIMEOUT ?? '0',
+            CLAUDE_STREAM_IDLE_TIMEOUT_MS: settings.env?.CLAUDE_STREAM_IDLE_TIMEOUT_MS ?? String(DEFAULT_TIMEOUT)
+          }
+        : {}),
       ANTHROPIC_MODEL: route.modelIds.primary,
       ANTHROPIC_DEFAULT_OPUS_MODEL: route.modelIds.opus,
       ANTHROPIC_DEFAULT_SONNET_MODEL: route.modelIds.sonnet,
@@ -905,6 +1019,9 @@ function mergeRuntimeSettings(
     },
     { additionalBypassRule: gatewayBypassRule(route) }
   )
+  if (route.branch === 'gateway' && !env.CLAUDE_CODE_SUBAGENT_MODEL?.trim()) {
+    env.CLAUDE_CODE_SUBAGENT_MODEL = route.modelIds.primary
+  }
   // `buildEnvironment` force-enables the SDK's ToolSearch via `ENABLE_TOOL_SEARCH=auto` before the
   // per-turn model is known, and the var is in the blocked list so agents cannot override it. When
   // the effective connection model rejects dynamically-loaded tool declarations (e.g. Kimi models
@@ -928,8 +1045,10 @@ export async function buildClaudeCodeWarmQueryRequestForAgentSession(
     key: request.key,
     options: request.options,
     initializeTimeoutMs: request.initializeTimeoutMs,
+    connectionRebuildSignature: request.connectionConfig.rebuildSignature,
     credentialsFingerprint: request.credentialsFingerprint,
     usageCapture: request.usageCapture,
-    knowledgeBaseIds: request.knowledgeBaseIds
+    knowledgeBaseIds: request.knowledgeBaseIds,
+    notificationContext: request.notificationContext
   }
 }

@@ -6,13 +6,16 @@ export const languageEnglishNameMap: Record<LanguageVarious, string> = {
   'en-US': 'English',
   'es-ES': 'Spanish',
   'fr-FR': 'French',
+  'it-IT': 'Italian',
   'ja-JP': 'Japanese',
   'pt-PT': 'Portuguese',
   'ro-RO': 'Romanian',
   'ru-RU': 'Russian',
+  'th-TH': 'Thai',
   'zh-CN': 'Chinese (Simplified)',
   'vi-VN': 'Vietnamese',
-  'zh-TW': 'Chinese (Traditional)'
+  'zh-TW': 'Chinese (Traditional)',
+  'tr-TR': 'Turkish'
 }
 
 /** Native-script display name for each language — mirrors the labels in AppearanceSettings' language picker. */
@@ -28,7 +31,10 @@ export const languageNativeNameMap: Record<LanguageVarious, string> = {
   'fr-FR': 'Français',
   'pt-PT': 'Português',
   'ro-RO': 'Română',
-  'vi-VN': 'Tiếng Việt'
+  'th-TH': 'ภาษาไทย',
+  'vi-VN': 'Tiếng Việt',
+  'tr-TR': 'Türkçe',
+  'it-IT': 'Italiano'
 }
 
 export const defaultLanguage = 'en-US'

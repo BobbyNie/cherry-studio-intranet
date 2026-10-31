@@ -1,7 +1,10 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
+
 import { getQuickPanelSearchAliases } from '@renderer/components/composer/quickPanel'
 import { PERMISSION_MODE_TOOLBAR_MANIFEST } from '@renderer/components/composer/tools/toolbarManifests'
 import { defineTool, type ToolRenderContext } from '@renderer/components/composer/tools/types'
 import {
+  FullAccessConfirmDialog,
   PermissionModeIcon,
   PermissionModeOptionLabel,
   PermissionModeWarning
@@ -10,7 +13,6 @@ import { useAgent } from '@renderer/hooks/agent/useAgent'
 import { useUpdateAgent } from '@renderer/hooks/agent/useAgent'
 import type { PermissionMode } from '@renderer/types/agent'
 import { getPermissionModeCards } from '@renderer/utils/agent'
-import { useCallback, useEffect, useMemo } from 'react'
 
 type PermissionModeContext = ToolRenderContext<readonly [], readonly []>
 
@@ -24,18 +26,40 @@ const usePermissionModeToolController = (context: PermissionModeContext) => {
   // solely by the permission mode (the per-tool allow-list was removed).
   const currentMode = agent?.configuration?.permission_mode ?? 'default'
   const permissionModeCards = useMemo(() => getPermissionModeCards(agent?.type), [agent?.type])
+  const [fullAccessPending, setFullAccessPending] = useState(false)
+
+  // Returns false when there is no agent yet so the confirm dialog stays open.
+  const applyMode = useCallback(
+    (nextMode: PermissionMode) => {
+      if (!agentId || !agent) return false
+      void updateAgent({ id: agentId, configuration: { permission_mode: nextMode } }, { showSuccessToast: false })
+      return true
+    },
+    [agent, agentId, updateAgent]
+  )
 
   const handleSelectMode = useCallback(
     (nextMode: PermissionMode) => {
-      if (!agentId || !agent || nextMode === currentMode) return
-
-      void updateAgent({ id: agentId, configuration: { permission_mode: nextMode } }, { showSuccessToast: false })
+      if (nextMode === currentMode) return
+      if (nextMode === 'bypassPermissions') {
+        setFullAccessPending(true)
+        return
+      }
+      setFullAccessPending(false)
+      applyMode(nextMode)
     },
-    [currentMode, agent, agentId, updateAgent]
+    [applyMode, currentMode]
   )
+
+  // Any newer mode (local or incoming) wins; confirming must never apply a stale dialog over it.
+  useEffect(() => {
+    setFullAccessPending(false)
+  }, [currentMode])
 
   const modeCard = permissionModeCards.find((card) => card.mode === currentMode)
   const tooltipTitle = modeCard ? t(modeCard.titleKey, modeCard.titleFallback) : ''
+  const launcherLabel = t('agent.settings.permissionMode.title', 'Permission Mode')
+  const launcherTooltip = tooltipTitle ? `${launcherLabel} · ${tooltipTitle}` : launcherLabel
   const modeSubmenu = useMemo(
     () =>
       permissionModeCards.map((card, index) => ({
@@ -69,21 +93,39 @@ const usePermissionModeToolController = (context: PermissionModeContext) => {
       {
         ...PERMISSION_MODE_TOOLBAR_MANIFEST.toolbar,
         sources: ['popover'],
-        label: t('agent.settings.permissionMode.title', 'Permission Mode'),
+        label: launcherLabel,
         description: tooltipTitle,
+        tooltip: launcherTooltip,
         searchAliases: getQuickPanelSearchAliases(t, 'agent.settings.permissionMode.title'),
         icon: <PermissionModeIcon mode={currentMode} />,
         submenu: modeSubmenu
       }
     ])
-  }, [currentMode, launcher, modeSubmenu, t, tooltipTitle])
+  }, [currentMode, launcher, launcherLabel, launcherTooltip, modeSubmenu, t, tooltipTitle])
 
-  return { currentMode, tooltipTitle }
+  return {
+    currentMode,
+    tooltipTitle,
+    fullAccessPending,
+    setFullAccessPending,
+    applyMode,
+    agentName: agent?.name.trim() || undefined
+  }
 }
 
 const PermissionModeComposerRuntime = ({ context }: { context: PermissionModeContext }) => {
-  usePermissionModeToolController(context)
-  return null
+  const { t } = context
+  const { fullAccessPending, setFullAccessPending, applyMode, agentName } = usePermissionModeToolController(context)
+
+  return (
+    <FullAccessConfirmDialog
+      open={fullAccessPending}
+      onOpenChange={setFullAccessPending}
+      onConfirm={() => applyMode('bypassPermissions')}
+      scopeName={agentName}
+      t={t}
+    />
+  )
 }
 
 const permissionModeTool = defineTool({

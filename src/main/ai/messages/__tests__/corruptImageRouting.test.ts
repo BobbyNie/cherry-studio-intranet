@@ -1,16 +1,16 @@
 import sharp from 'sharp'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 
+vi.mock('@logger', () => ({ loggerService: { withContext: () => ({ warn: vi.fn() }) } }))
 const { files } = vi.hoisted(() => ({ files: new Map<string, Buffer>() }))
-vi.mock('@application', async () => {
-  const { mockApplicationFactory } = await import('@test-mocks/main/application')
-  return mockApplicationFactory({
-    FileManager: {
+vi.mock('@application', () => ({
+  application: {
+    get: () => ({
       read: async (id: string) => ({ content: files.get(id)!.toString('base64'), mime: 'image/png' }),
       getById: async () => ({ ext: 'png' })
-    }
-  } as Parameters<typeof mockApplicationFactory>[0])
-})
+    })
+  }
+}))
 vi.mock('@main/utils/file', () => ({
   read: async (path: string) => ({ data: files.get(path)!.toString('base64'), mime: 'image/png' })
 }))
