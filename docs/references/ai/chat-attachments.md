@@ -20,6 +20,18 @@ tool. A weak (or non-tool-calling) model still sees every attachment, and a
 provider that handles a modality natively keeps doing so — no capability
 regression.
 
+## Local image validation
+
+Before native dispatch, local PNG, JPEG, WebP, and GIF data undergo strict
+pixel decoding with Sharp. Invalid images use the existing named unreadable-file
+note. The pipeline does not change persisted messages or re-encode valid images.
+The decoder uses a 100-million-pixel input limit.
+
+This check does not fetch remote URLs. Other image formats keep their existing
+routing. A truncated image that a tolerant viewer can display can still fail
+strict decoding. This check covers the normal chat attachment pipeline, not
+every agent runtime or gateway.
+
 ## Routing matrix
 
 Decided per file part in `prepareChatMessages`
