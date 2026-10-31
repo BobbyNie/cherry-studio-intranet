@@ -1,5 +1,8 @@
 export const DEFAULT_TIMEOUT = 30 * 1000 * 60
 
+/** Parsed-chunk idle bound for chat, including silent reasoning without content chunks. */
+export const CHAT_STREAM_IDLE_TIMEOUT_MS = 120 * 1000 * 60
+
 export const DEFAULT_MAX_TOKENS = 8192
 
 /**

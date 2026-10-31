@@ -563,7 +563,10 @@ const stream: ReadableStream<UIMessageChunk> = await aiService.streamText({
 
 **Step 2 — wrap with `withIdleTimeout`.** Resets per chunk; on idle
 timeout it aborts `exec.abortController`, which the upstream request is
-already wired to.
+already wired to. Chat and prompt streams default to 120 minutes of parsed-chunk
+inactivity (`CHAT_STREAM_IDLE_TIMEOUT_MS`). Provider SSE comments do not reset
+this timer. An explicit `requestOptions.timeout` overrides this default.
+Other users of `DEFAULT_TIMEOUT` retain the existing 30-minute bound.
 
 **Step 3 — `pipeStreamLoop` tees the chunk stream.**
 
