@@ -2,9 +2,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { resolveKnowledgeFileData, resolveKnowledgeFileMetadataEntryData } from '../knowledgeFileEntry'
 
+const { requestMock } = vi.hoisted(() => ({ requestMock: vi.fn() }))
+vi.mock('@renderer/ipc', () => ({ ipcApi: { request: requestMock } }))
+
 describe('knowledgeFileEntry', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    requestMock.mockResolvedValue({ kind: 'file' })
     Object.defineProperty(window, 'api', {
       configurable: true,
       value: {
@@ -37,6 +41,17 @@ describe('knowledgeFileEntry', () => {
       source: '/external/from-metadata.pdf',
       path: '/external/from-metadata.pdf'
     })
+  })
+
+  it.each([null, { kind: 'directory' }])('rejects unavailable file metadata %j', async (metadata) => {
+    requestMock.mockResolvedValue(metadata)
+    await expect(resolveKnowledgeFileData('/tmp/missing.pdf')).rejects.toThrow()
+    expect(requestMock).toHaveBeenCalledWith('file.get_metadata', { kind: 'path', path: '/tmp/missing.pdf' })
+  })
+
+  it('propagates metadata lookup failures so callers can skip the file', async () => {
+    requestMock.mockRejectedValue(new Error('IPC unavailable'))
+    await expect(resolveKnowledgeFileData('/tmp/report.pdf')).rejects.toThrow('IPC unavailable')
   })
 
   it('rejects blank paths before creating item data', async () => {

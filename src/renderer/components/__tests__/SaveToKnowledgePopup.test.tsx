@@ -10,6 +10,7 @@ import type React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
+  request: vi.fn(),
   getMessageTitle: vi.fn(),
   processMessageContent: vi.fn(),
   submitKnowledgeItems: vi.fn()
@@ -18,6 +19,8 @@ const mocks = vi.hoisted(() => ({
 // This suite renders the real popup under a real PopupHost, so opt out of the
 // global services/popup mock installed in tests/renderer.setup.ts.
 vi.mock('@renderer/services/popup', async (importOriginal) => await importOriginal())
+
+vi.mock('@renderer/ipc', () => ({ ipcApi: { request: mocks.request } }))
 
 vi.mock('@renderer/hooks/useKnowledgeBase', () => ({
   useKnowledgeBases: vi.fn()
@@ -182,6 +185,7 @@ function createMessageWithFiles(files: FileMetadata[]): MessageExportView {
 describe('SaveToKnowledgePopup', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.request.mockResolvedValue({ kind: 'file' })
     Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
       configurable: true,
       value: vi.fn()
@@ -307,6 +311,33 @@ describe('SaveToKnowledgePopup', () => {
         }
       }
     ])
+  })
+
+  it('saves text and valid files when an absolute attachment path is missing', async () => {
+    mocks.request.mockImplementation(async (_route: string, handle: { path: string }) =>
+      handle.path === '/tmp/missing.pdf' ? null : { kind: 'file' }
+    )
+    const message = createMessageWithFiles([createFile('/tmp/ok.pdf', 'ok'), createFile('/tmp/missing.pdf', 'missing')])
+    message.parts = [{ type: 'text', text: 'Keep this conversation' }]
+    mocks.processMessageContent.mockReturnValue({
+      text: 'Keep this conversation',
+      files: (message as MessageExportView & { testFiles: FileMetadata[] }).testFiles
+    })
+    const { promise } = renderPopup(message)
+    await waitFor(() => expect(screen.getByRole('button', { name: 'common.save' })).not.toBeDisabled())
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'common.save' }))
+      await promise
+    })
+
+    expect(mocks.submitKnowledgeItems).toHaveBeenCalledTimes(1)
+    expect(mocks.submitKnowledgeItems).toHaveBeenCalledWith([
+      { type: 'note', data: { source: expect.any(String), content: 'Keep this conversation' } },
+      { type: 'file', data: { source: '/tmp/ok.pdf', path: '/tmp/ok.pdf' } }
+    ])
+    expect(toast.warning).toHaveBeenCalledWith('chat.save.knowledge.error.file_partial_failed:{"count":1}')
+    await expect(promise).resolves.toEqual({ success: true, savedCount: 2 })
   })
 
   it('saves resolvable files and warns about failed files', async () => {

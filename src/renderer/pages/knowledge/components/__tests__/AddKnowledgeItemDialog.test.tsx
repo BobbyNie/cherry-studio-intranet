@@ -8,6 +8,8 @@ const mockSubmitKnowledgeItems = vi.fn()
 const mockUseKnowledgePage = vi.fn()
 const mockUseAddKnowledgeItems = vi.fn()
 const mockFileSelect = vi.fn()
+const { mockIpcRequest } = vi.hoisted(() => ({ mockIpcRequest: vi.fn() }))
+vi.mock('@renderer/ipc', () => ({ ipcApi: { request: mockIpcRequest } }))
 const mockSelectFolder = vi.fn()
 const mockGetPathForFile = vi.fn()
 const mockReadExternal = vi.fn()
@@ -260,6 +262,7 @@ vi.mock('react-i18next', () => {
 describe('AddKnowledgeItemDialog', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mockIpcRequest.mockResolvedValue({ kind: 'file' })
     mockUseKnowledgePage.mockReturnValue({ selectedBaseId: 'base-1', pendingAddSource: 'file' })
     mockUseAddKnowledgeItems.mockReturnValue({
       submit: mockSubmitKnowledgeItems,
@@ -323,6 +326,20 @@ describe('AddKnowledgeItemDialog', () => {
       })
       expect(toast.error).not.toHaveBeenCalled()
     })
+
+    it.each([null, { kind: 'directory' }])(
+      'reports unavailable selected file metadata %j without submitting',
+      async (metadata) => {
+        mockIpcRequest.mockResolvedValue(metadata)
+        mockFileSelect.mockResolvedValueOnce([createSelectedFile('missing.pdf')])
+        const onOpenChange = vi.fn()
+        render(<AddKnowledgeItemDialog open onOpenChange={onOpenChange} />)
+
+        await waitFor(() => expect(toast.error).toHaveBeenCalled())
+        expect(mockSubmitKnowledgeItems).not.toHaveBeenCalled()
+        expect(onOpenChange).toHaveBeenCalledWith(false)
+      }
+    )
 
     it('closes without submitting when the picker is cancelled', async () => {
       mockFileSelect.mockResolvedValueOnce(null)
