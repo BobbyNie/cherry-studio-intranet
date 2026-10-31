@@ -161,10 +161,10 @@ export function insertManyWithOrderKey<TTable extends TableWithOrderKey, TValues
 
   let keys: string[]
   if (position === 'last') {
-    const largest = selectBoundaryKey(tx, table, 'last', scope)
+    const largest = selectRepairedBoundaryKey(tx, table, 'last', scope)
     keys = generateOrderKeySequenceBetween(largest, null, valuesList.length)
   } else {
-    const smallest = selectBoundaryKey(tx, table, 'first', scope)
+    const smallest = selectRepairedBoundaryKey(tx, table, 'first', scope)
     keys = generateOrderKeySequenceBetween(null, smallest, valuesList.length)
   }
 
@@ -419,6 +419,62 @@ function selectBoundaryKey(tx: TxLike, table: TableWithOrderKey, which: 'first' 
     .all()
   const first = rows[0] as { orderKey: string | null } | undefined
   return first?.orderKey ?? null
+}
+
+// The library has no public validator; use its generator as the key syntax authority.
+function isValidOrderKey(key: string): boolean {
+  try {
+    generateKeyBetween(key, null)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function collectInvalidBoundaryKeys(
+  tx: TxLike,
+  table: TableWithOrderKey,
+  which: 'first' | 'last',
+  scope?: SQL
+): { invalidKeys: string[]; nearestValid: string | null } {
+  const side = which === 'last' ? 'predecessor' : 'successor'
+  const invalidKeys: string[] = []
+  let cursor = selectBoundaryKey(tx, table, which, scope)
+  while (cursor !== null && !isValidOrderKey(cursor)) {
+    invalidKeys.push(cursor)
+    cursor = selectAdjacentKey(tx, table, side, cursor, scope)
+  }
+  return { invalidKeys, nearestValid: cursor }
+}
+
+// Repair legacy invalid boundaries so registry inserts survive without reordering existing rows.
+function selectRepairedBoundaryKey(
+  tx: TxLike,
+  table: TableWithOrderKey,
+  which: 'first' | 'last',
+  scope?: SQL
+): string | null {
+  const { invalidKeys, nearestValid } = collectInvalidBoundaryKeys(tx, table, which, scope)
+  if (invalidKeys.length === 0) return nearestValid
+
+  // `invalidKeys` was collected extremum-inward; assigning in reverse walks
+  // outward from `nearestValid`, preserving the rows' relative order.
+  let anchor = nearestValid
+  let newKey = ''
+  for (const invalidKey of invalidKeys.reverse()) {
+    newKey = which === 'last' ? generateOrderKeyBetween(anchor, null) : generateOrderKeyBetween(null, anchor)
+    const where = scope ? and(eq(table.orderKey, invalidKey), scope)! : eq(table.orderKey, invalidKey)
+    tx.update(table).set({ orderKey: newKey }).where(where).run()
+    logger.warn('insertManyWithOrderKey: re-keyed legacy invalid order key', {
+      table: getTableName(table),
+      invalidKey,
+      newKey
+    })
+    anchor = newKey
+  }
+  // The last re-keyed value is the outermost of the run, so its replacement is
+  // the scope's new extremum and the batch anchors beyond it.
+  return newKey
 }
 
 /**
