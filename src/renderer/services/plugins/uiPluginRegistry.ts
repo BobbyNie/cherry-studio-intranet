@@ -367,44 +367,86 @@ export function attachPluginI18nBridge(registry: UiPluginRegistry, i18nInstance:
   }
 }
 
+type I18nStoreEmitter = {
+  on?: (event: string, listener: (...args: unknown[]) => void) => void
+  off?: (event: string, listener: (...args: unknown[]) => void) => void
+}
+
+type StoreVersionTracker = {
+  readonly nsVersions: Map<string, number>
+  readonly listeners: Set<(ns: string) => void>
+}
+
+type InstanceLanguageTracker = {
+  languageVersion: number
+  readonly listeners: Set<() => void>
+}
+
+const storeVersionTrackers = new WeakMap<object, StoreVersionTracker>()
+const instanceLanguageTrackers = new WeakMap<object, InstanceLanguageTracker>()
+
+// Keep version counters on the external i18n store/instance so hidden React Activities never miss updates.
+function getStoreVersionTracker(store: I18nStoreEmitter | undefined): StoreVersionTracker | undefined {
+  if (!store || typeof store !== 'object') return undefined
+  const existing = storeVersionTrackers.get(store)
+  if (existing) return existing
+  const tracker: StoreVersionTracker = {
+    nsVersions: new Map(),
+    listeners: new Set()
+  }
+  const handleResourceChange = (_lng: unknown, ns: unknown) => {
+    if (typeof ns !== 'string') return
+    tracker.nsVersions.set(ns, (tracker.nsVersions.get(ns) ?? 0) + 1)
+    for (const listener of tracker.listeners) {
+      listener(ns)
+    }
+  }
+  store.on?.('added', handleResourceChange)
+  store.on?.('removed', handleResourceChange)
+  storeVersionTrackers.set(store, tracker)
+  return tracker
+}
+
+function getInstanceLanguageTracker(i18nInstance: I18nInstance): InstanceLanguageTracker {
+  const existing = instanceLanguageTrackers.get(i18nInstance)
+  if (existing) return existing
+  const tracker: InstanceLanguageTracker = {
+    languageVersion: 0,
+    listeners: new Set()
+  }
+  const handleLanguageChanged = () => {
+    tracker.languageVersion += 1
+    for (const listener of tracker.listeners) {
+      listener()
+    }
+  }
+  i18nInstance.on?.('languageChanged', handleLanguageChanged)
+  instanceLanguageTrackers.set(i18nInstance, tracker)
+  return tracker
+}
+
 /** Re-renders consumers when a plugin's lazy `plugin:<id>` bundle is added or removed. */
 export function usePluginI18nBundleVersion(pluginId: string, i18nInstance: I18nInstance = i18n): number {
   const targetNs = getPluginI18nNamespace(pluginId)
-  const storeRef = i18nInstance.store as
-    | {
-        on?: (event: string, listener: (...args: unknown[]) => void) => void
-        off?: (event: string, listener: (...args: unknown[]) => void) => void
-      }
-    | undefined
-
-  const versionRef = useMemo(() => ({ current: 0 }), [])
+  const storeTracker = getStoreVersionTracker(i18nInstance.store as I18nStoreEmitter | undefined)
 
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
-      if (!storeRef?.on || !storeRef?.off) return () => {}
-      const handleAdded = (_lng: unknown, ns: unknown) => {
-        if (ns !== targetNs) return
-        versionRef.current += 1
-        onStoreChange()
+      if (!storeTracker) return () => {}
+      const listener = (ns: string) => {
+        if (ns === targetNs) onStoreChange()
       }
-      const handleRemoved = (_lng: unknown, ns: unknown) => {
-        if (ns !== targetNs) return
-        versionRef.current += 1
-        onStoreChange()
-      }
-      storeRef.on('added', handleAdded)
-      storeRef.on('removed', handleRemoved)
+      storeTracker.listeners.add(listener)
       return () => {
-        storeRef.off?.('added', handleAdded)
-        storeRef.off?.('removed', handleRemoved)
+        storeTracker.listeners.delete(listener)
       }
     },
-    [storeRef, targetNs, versionRef]
+    [storeTracker, targetNs]
   )
 
   return useSyncExternalStore(
     subscribe,
-    () => versionRef.current,
+    () => storeTracker?.nsVersions.get(targetNs) ?? 0,
     () => 0
   )
 }
@@ -431,43 +473,42 @@ export function usePluginsI18nVersion(
     () => [...new Set(pluginIds.filter((id): id is string => Boolean(id)))].sort().join('\0'),
     [pluginIds]
   )
-  const storeRef = i18nInstance.store as
-    | {
-        on?: (event: string, listener: (...args: unknown[]) => void) => void
-        off?: (event: string, listener: (...args: unknown[]) => void) => void
-      }
-    | undefined
-  const versionRef = useMemo(() => ({ current: 0 }), [])
+  const targetNamespaces = useMemo(
+    () => (namespaceKey ? namespaceKey.split('\0').map(getPluginI18nNamespace) : []),
+    [namespaceKey]
+  )
+  const storeTracker = getStoreVersionTracker(i18nInstance.store as I18nStoreEmitter | undefined)
+  const instanceTracker = getInstanceLanguageTracker(i18nInstance)
 
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
-      if (!namespaceKey) return () => {}
-      const targetNamespaces = new Set(namespaceKey.split('\0').map(getPluginI18nNamespace))
-      const bump = () => {
-        versionRef.current += 1
-        onStoreChange()
+      if (targetNamespaces.length === 0) return () => {}
+      const targetNamespaceSet = new Set(targetNamespaces)
+      const handleResourceChange = (ns: string) => {
+        if (targetNamespaceSet.has(ns)) onStoreChange()
       }
-      const handleResourceChange = (_lng: unknown, ns: unknown) => {
-        if (typeof ns !== 'string' || !targetNamespaces.has(ns)) return
-        bump()
-      }
-      storeRef?.on?.('added', handleResourceChange)
-      storeRef?.on?.('removed', handleResourceChange)
-      i18nInstance.on?.('languageChanged', bump)
+      storeTracker?.listeners.add(handleResourceChange)
+      instanceTracker.listeners.add(onStoreChange)
       return () => {
-        storeRef?.off?.('added', handleResourceChange)
-        storeRef?.off?.('removed', handleResourceChange)
-        i18nInstance.off?.('languageChanged', bump)
+        storeTracker?.listeners.delete(handleResourceChange)
+        instanceTracker.listeners.delete(onStoreChange)
       }
     },
-    [i18nInstance, namespaceKey, storeRef, versionRef]
+    [instanceTracker, storeTracker, targetNamespaces]
   )
 
-  return useSyncExternalStore(
-    subscribe,
-    () => versionRef.current,
-    () => 0
-  )
+  const getSnapshot = useCallback(() => {
+    if (targetNamespaces.length === 0) return 0
+    let version = instanceTracker.languageVersion
+    if (storeTracker) {
+      for (const ns of targetNamespaces) {
+        version += storeTracker.nsVersions.get(ns) ?? 0
+      }
+    }
+    return version
+  }, [instanceTracker, storeTracker, targetNamespaces])
+
+  return useSyncExternalStore(subscribe, getSnapshot, () => 0)
 }
 
 /**

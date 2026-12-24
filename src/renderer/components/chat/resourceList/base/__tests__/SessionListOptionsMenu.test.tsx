@@ -217,6 +217,44 @@ describe('SessionListOptionsMenu', () => {
     await waitFor(() => expect(screen.getByRole('menuitemcheckbox', { name: 'Live Status' })).toBeInTheDocument())
   })
 
+  it('re-translates plugin toggle labels when a plugin locale bundle loads while hidden in an Activity', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    const view = render(
+      <Activity mode="visible">
+        <SessionListOptionsMenu mode="time" onChange={onChange} />
+      </Activity>
+    )
+
+    view.rerender(
+      <Activity mode="hidden">
+        <SessionListOptionsMenu mode="time" onChange={onChange} />
+      </Activity>
+    )
+
+    act(() => {
+      testI18n.addResourceBundle(
+        'en-US',
+        getPluginI18nNamespace('builtin.test-badge'),
+        { sidebar: { badge: { label: 'Live Status' } } },
+        true,
+        true
+      )
+    })
+
+    view.rerender(
+      <Activity mode="visible">
+        <SessionListOptionsMenu mode="time" onChange={onChange} />
+      </Activity>
+    )
+
+    await user.click(screen.getByRole('button', { name: 'chat.list.options' }))
+    await user.click(screen.getByRole('menuitem', { name: /^agent\.session\.show\.title/ }))
+    await user.keyboard('{ArrowRight}')
+
+    expect(await screen.findByRole('menuitemcheckbox', { name: 'Live Status' })).toBeInTheDocument()
+  })
+
   it('updates every Show label after the Work Activity is hidden during a language change', async () => {
     const user = userEvent.setup()
     testI18n.addResourceBundle('en-US', 'translation', enUS)
@@ -256,9 +294,10 @@ describe('SessionListOptionsMenu', () => {
       await user.click(screen.getByRole('menuitem', { name: show }))
       await user.keyboard('{ArrowRight}')
       for (const [index, label] of labels.entries()) {
-        expect(
-          await screen.findByRole('menuitemcheckbox', { name: new RegExp(label) }, { timeout: 5000 })
-        ).toHaveAttribute('aria-checked', index === 0 || index === 1 || index === 4 ? 'true' : 'false')
+        expect(await screen.findByRole('menuitemcheckbox', { name: new RegExp(label) })).toHaveAttribute(
+          'aria-checked',
+          index === 0 || index === 1 || index === 4 ? 'true' : 'false'
+        )
       }
       await user.keyboard('{Escape}{Escape}')
     }
@@ -283,6 +322,6 @@ describe('SessionListOptionsMenu', () => {
     await user.click(screen.getByRole('menuitem', { name: /^会话显示/ }))
     await user.keyboard('{ArrowRight}')
 
-    expect(await screen.findByRole('menuitemcheckbox', { name: '工作树' }, { timeout: 5000 })).toBeInTheDocument()
+    expect(await screen.findByRole('menuitemcheckbox', { name: '工作树' })).toBeInTheDocument()
   })
 })
