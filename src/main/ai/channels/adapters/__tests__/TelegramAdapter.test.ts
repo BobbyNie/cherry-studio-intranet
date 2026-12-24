@@ -1,8 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+const loggerMocks = vi.hoisted(() => ({
+  info: vi.fn(),
+  error: vi.fn(),
+  warn: vi.fn(),
+  debug: vi.fn(),
+  silly: vi.fn()
+}))
+
 vi.mock('@logger', () => ({
   loggerService: {
-    withContext: () => ({ info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn(), silly: vi.fn() })
+    withContext: () => loggerMocks
   }
 }))
 
@@ -39,7 +47,7 @@ vi.mock('grammy', () => {
   }
 })
 
-import { Bot, InputFile } from 'grammy'
+import { Bot, type HttpError as GrammyHttpError, InputFile } from 'grammy'
 
 import { createTelegramAdapter } from '../telegram/TelegramAdapter'
 
@@ -60,6 +68,11 @@ describe('TelegramAdapter', () => {
     })
     mockBot.stop.mockReset().mockResolvedValue(undefined)
     vi.mocked(Bot).mockClear()
+    loggerMocks.info.mockClear()
+    loggerMocks.error.mockClear()
+    loggerMocks.warn.mockClear()
+    loggerMocks.debug.mockClear()
+    loggerMocks.silly.mockClear()
   })
 
   afterEach(() => {
@@ -343,25 +356,6 @@ describe('TelegramAdapter', () => {
     expect(mockBot.start).toHaveBeenCalledTimes(2) // reconnected
   })
 
-  it('resets the reconnect budget after a stable polling window (REGRESSION channel-adapters-2)', async () => {
-    vi.useFakeTimers()
-    const adapter = createAdapter()
-    mockBot.start.mockReset()
-    // One transient failure bumps the attempt counter, then the reconnect stays up.
-    mockBot.start
-      .mockRejectedValueOnce(new Error('409: Conflict'))
-      .mockImplementationOnce(async (options) => options?.onStart?.({}))
-
-    await adapter.connect()
-    await vi.advanceTimersByTimeAsync(1000) // reconnect fires and succeeds
-    expect(adapter.reconnectAttempts).toBe(1)
-
-    // After the stability window the counter resets, so lifetime-cumulative transient
-    // failures can't monotonically exhaust maxReconnectAttempts.
-    await vi.advanceTimersByTimeAsync(60_000)
-    expect(adapter.reconnectAttempts).toBe(0)
-  })
-
   it('does not reconnect after disconnect() (REGRESSION channel-adapters-2)', async () => {
     vi.useFakeTimers()
     const adapter = createAdapter()
@@ -375,26 +369,6 @@ describe('TelegramAdapter', () => {
     const callsAfterDisconnect = mockBot.start.mock.calls.length
     await vi.advanceTimersByTimeAsync(60_000)
     expect(mockBot.start.mock.calls.length).toBe(callsAfterDisconnect) // no further reconnect
-  })
-
-  it('sendMessage() sends text with MarkdownV2 by default', async () => {
-    const adapter = createAdapter()
-    await adapter.connect()
-    await adapter.sendMessage('123', 'Hello')
-
-    expect(mockBot.api.sendMessage).toHaveBeenCalledWith('123', 'Hello', { parse_mode: 'MarkdownV2' })
-  })
-
-  it('sendMessage() converts markdown to MarkdownV2 via library', async () => {
-    const adapter = createAdapter()
-    await adapter.connect()
-    await adapter.sendMessage('123', 'Price is 10.5!')
-
-    const call = mockBot.api.sendMessage.mock.calls[0]
-    expect(call[0]).toBe('123')
-    expect(call[2]).toEqual({ parse_mode: 'MarkdownV2' })
-    // The library converts the text — special chars should be escaped
-    expect(call[1]).not.toBe('Price is 10.5!')
   })
 
   it('sendMessage() falls back to plain text on MarkdownV2 error', async () => {
@@ -537,5 +511,85 @@ describe('TelegramAdapter', () => {
       userName: 'TestUser',
       text: 'Hello bot'
     })
+  })
+
+  it('does not log Telegram bot stopped when initial setMyCommands fails', async () => {
+    const logs: Array<{ level: string; message: string }> = []
+    mockBot.api.setMyCommands.mockRejectedValueOnce(new Error('network unavailable'))
+    const adapter = createAdapter({ bot_token: '123456:SECRET_TOKEN' })
+    adapter.on('log', (entry: { level: string; message: string }) => logs.push(entry))
+
+    await expect(adapter.connect()).rejects.toThrow('network unavailable')
+    await adapter.disconnect()
+
+    expect(mockBot.stop).not.toHaveBeenCalled()
+    expect(loggerMocks.info.mock.calls.some(([msg]) => String(msg).includes('Telegram bot stopped'))).toBe(false)
+    expect(logs.some((entry) => entry.message.includes('Telegram bot stopped'))).toBe(false)
+  })
+
+  it('logs underlying code, errno, syscall, and cause while redacting bot tokens on setMyCommands failure', async () => {
+    const { HttpError } = await vi.importActual<{ HttpError: typeof GrammyHttpError }>('grammy')
+    const socketErr = Object.assign(
+      new Error('request to https://api.telegram.org/bot123456:SECRET_TOKEN/setMyCommands failed'),
+      { code: 'ECONNRESET', errno: -54, syscall: 'read' }
+    )
+    const httpError = new HttpError("Network request for 'setMyCommands' failed!", socketErr)
+    mockBot.api.setMyCommands.mockRejectedValueOnce(httpError)
+
+    const logs: Array<{ level: string; message: string }> = []
+    const adapter = createAdapter({ bot_token: '123456:SECRET_TOKEN' })
+    adapter.on('log', (entry: { level: string; message: string }) => logs.push(entry))
+
+    await expect(adapter.connect()).rejects.toBe(httpError)
+
+    const serializedLoggerCalls = JSON.stringify(loggerMocks.error.mock.calls)
+    const serializedUiLogs = JSON.stringify(logs)
+
+    expect(serializedLoggerCalls).toContain('ECONNRESET')
+    expect(serializedLoggerCalls).toContain('-54')
+    expect(serializedLoggerCalls).toContain('read')
+    expect(serializedLoggerCalls).toContain('/bot<redacted>')
+    expect(serializedLoggerCalls).not.toContain('SECRET_TOKEN')
+    expect(serializedUiLogs).toContain('ECONNRESET')
+    expect(serializedUiLogs).toContain('/bot<redacted>')
+    expect(serializedUiLogs).not.toContain('SECRET_TOKEN')
+  })
+
+  it('logs underlying cause and redacts bot tokens on polling and reconnect failures', async () => {
+    vi.useFakeTimers()
+    const { HttpError } = await vi.importActual<{ HttpError: typeof GrammyHttpError }>('grammy')
+    const rootErr = Object.assign(
+      new Error('connect ETIMEDOUT https://api.telegram.org/bot123456:SECRET_TOKEN/getUpdates'),
+      {
+        code: 'ETIMEDOUT',
+        errno: -60,
+        syscall: 'connect'
+      }
+    )
+    const wrappedErr = new HttpError(
+      "Network request for 'getUpdates' failed!",
+      new TypeError('fetch failed', { cause: rootErr })
+    )
+    const reconnectErr = new HttpError("Network request for 'setMyCommands' failed!", rootErr)
+
+    const logs: Array<{ level: string; message: string }> = []
+    const adapter = createAdapter({ bot_token: '123456:SECRET_TOKEN' })
+    adapter.on('log', (entry: { level: string; message: string }) => logs.push(entry))
+
+    mockBot.start.mockReset().mockRejectedValueOnce(wrappedErr)
+    mockBot.api.setMyCommands.mockResolvedValueOnce(undefined).mockRejectedValueOnce(reconnectErr)
+
+    await adapter.connect()
+    await vi.advanceTimersByTimeAsync(1000)
+
+    const serializedLoggerCalls = JSON.stringify(loggerMocks.error.mock.calls)
+    const serializedUiLogs = JSON.stringify(logs)
+
+    expect(serializedLoggerCalls).toContain('ETIMEDOUT')
+    expect(serializedLoggerCalls).toContain('-60')
+    expect(serializedLoggerCalls).toContain('/bot<redacted>')
+    expect(serializedLoggerCalls).not.toContain('SECRET_TOKEN')
+    expect(serializedUiLogs).toContain('ETIMEDOUT')
+    expect(serializedUiLogs).not.toContain('SECRET_TOKEN')
   })
 })

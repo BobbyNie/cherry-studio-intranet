@@ -1,3 +1,4 @@
+import { MockCherrystudioUI } from '@test-mocks/renderer/CherrystudioUI'
 import { fireEvent, render, screen } from '@testing-library/react'
 import type { ComponentPropsWithoutRef, ReactNode, RefObject } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -24,7 +25,7 @@ vi.mock('@renderer/components/Preview/MermaidPreview', () => ({
 
 vi.mock('@cherrystudio/ui', () => ({
   EmptyState: ({ title }: { title: string }) => <div>{title}</div>,
-  Scrollbar: ({ children, ...props }: ComponentPropsWithoutRef<'div'>) => <div {...props}>{children}</div>,
+  ScrollArea: MockCherrystudioUI.ScrollArea,
   Tooltip: ({ children }: { children: ReactNode }) => children,
   Button: (props: ComponentPropsWithoutRef<'button'>) => <button type="button" {...props} />
 }))
@@ -46,7 +47,17 @@ const renderPreview = () =>
 describe('MermaidFilePreview', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    Object.defineProperty(window, 'api', { configurable: true, value: { fs: { readText: mocks.readText } } })
+    Object.defineProperty(window, 'api', {
+      configurable: true,
+      value: {
+        ipcApi: {
+          request: async (route: string, input: { path: string; detectEncoding?: boolean }) => {
+            if (route !== 'file.read_text' || !input.detectEncoding) throw new Error(`Unexpected request: ${route}`)
+            return { ok: true, data: await mocks.readText(input.path) }
+          }
+        }
+      }
+    })
   })
 
   it('renders the file’s source as a diagram that fills the preview', async () => {

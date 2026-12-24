@@ -1,18 +1,12 @@
-import { createFileRoute, Navigate } from '@tanstack/react-router'
+import { createFileRoute, redirect } from '@tanstack/react-router'
 
-import { SettingsContentColumn } from '@renderer/components/SettingsPrimitives'
-import McpMarketList from '@renderer/pages/settings/McpSettings/McpMarketList'
 import { isMarketplaceDisabled } from '@shared/utils/intranet'
 
-const MarketplacesWrapper = () =>
-  isMarketplaceDisabled() ? (
-    <Navigate to="/settings/mcp/servers" replace />
-  ) : (
-    <SettingsContentColumn className="pt-2">
-      <McpMarketList />
-    </SettingsContentColumn>
-  )
+export function redirectToMcpSources() {
+  if (isMarketplaceDisabled()) {
+    throw redirect({ to: '/app/marketplace/mcp', replace: true })
+  }
+  throw redirect({ to: '/app/marketplace', search: { mcpView: 'sources' } })
+}
 
-export const Route = createFileRoute('/settings/mcp/marketplaces')({
-  component: MarketplacesWrapper
-})
+export const Route = createFileRoute('/settings/mcp/marketplaces')({ beforeLoad: redirectToMcpSources })

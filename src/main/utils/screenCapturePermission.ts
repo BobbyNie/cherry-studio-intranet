@@ -1,4 +1,3 @@
-import { systemPreferences } from 'electron'
 /**
  * The macOS screen-recording (TCC) permission gate.
  *
@@ -8,6 +7,7 @@ import { systemPreferences } from 'electron'
  * query without importing the screenshot barrel, which would pull the overlay service,
  * OCR and media-protocol modules into every app launch.
  */
+import { systemPreferences } from 'electron'
 
 import { loggerService } from '@logger'
 import { isMac } from '@main/core/platform'

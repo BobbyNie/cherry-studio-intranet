@@ -5,7 +5,13 @@ import { openExternal } from '@main/utils/openExternal'
 import type { WindowId } from '@shared/ipc/types'
 import type { SystemProviderIds } from '@shared/utils/systemProviderId'
 
-import { describeOAuthError, OAuthServiceError, OAuthSignInCancelledError, OAuthTransientError } from '../errors'
+import {
+  describeOAuthError,
+  OAuthAuthenticationRequiredError,
+  OAuthServiceError,
+  OAuthSignInCancelledError,
+  OAuthTransientError
+} from '../errors'
 import { LoopbackCallbackTransport } from './LoopbackCallbackTransport'
 import { ProviderAuthConfigOAuthTokenStore } from './OAuthTokenStore'
 import { OAuthHttpError } from './PkceOAuthClient'
@@ -64,7 +70,7 @@ function isTerminalRefreshError(error: unknown): boolean {
 export class OAuthRuntimeService extends BaseService {
   private readonly logger = loggerService.withContext('OAuthRuntimeService')
   private readonly tokenStore: OAuthTokenStore = new ProviderAuthConfigOAuthTokenStore()
-  private readonly definitions = oauthProviderDefinitions
+  private readonly definitions: Record<string, OAuthRuntimeProviderDefinition> = oauthProviderDefinitions
   private readonly transports = new Map<string, LoopbackCallbackTransport>()
   private readonly refreshPromises = new Map<string, Promise<RefreshResult>>()
   private readonly activeSignIns = new Map<string, ActiveSignIn>()
@@ -88,6 +94,7 @@ export class OAuthRuntimeService extends BaseService {
     if (this.teardownPromise) return this.teardownPromise
 
     this.stopping = true
+    for (const definition of Object.values(this.definitions)) definition.disposeSessionResources?.()
     const activePromises = [...this.activeSignIns.values()].map(({ operation, promise }) => {
       if (this.isSignInCancellable(operation.phase)) operation.controller.abort()
       return promise
@@ -109,7 +116,7 @@ export class OAuthRuntimeService extends BaseService {
   }
 
   private getDefinition(providerId: string): OAuthRuntimeProviderDefinition {
-    const definition = this.definitions[providerId as keyof typeof this.definitions]
+    const definition = this.definitions[providerId]
     if (!definition) {
       throw new OAuthServiceError(`No OAuth provider registered for provider: ${providerId}`)
     }
@@ -181,6 +188,7 @@ export class OAuthRuntimeService extends BaseService {
       // token and force a full re-auth.
       operation.phase = 'persist'
       await this.persistTokens(definition, tokenData)
+      definition.disposeSessionResources?.()
       const result = await definition.afterPersistTokens?.(tokenData, context)
       providerService.update(definition.providerId, { isEnabled: true })
       this.logger.info(`${definition.providerId} sign-in succeeded`)
@@ -408,11 +416,13 @@ export class OAuthRuntimeService extends BaseService {
     doFetch: (input: RequestInfo | URL, init: RequestInit) => Promise<Response>,
     options: OAuthFetchOptions = {}
   ): Promise<Response> {
+    if (this.stopping) throw new OAuthServiceError('OAuth runtime is stopping')
     this.getDefinition(providerId)
     const { context, notSignedInMessage, onUnauthorized } = options
     const creds = await this.getValidAccessToken(providerId, context)
+    if (this.stopping) throw new OAuthServiceError('OAuth runtime is stopping')
     if (!creds?.accessToken) {
-      throw new OAuthServiceError(notSignedInMessage ?? `Not signed in to ${providerId}`)
+      throw new OAuthAuthenticationRequiredError(providerId, notSignedInMessage)
     }
 
     const first = buildRequest(creds)
@@ -421,6 +431,7 @@ export class OAuthRuntimeService extends BaseService {
       let refreshed: OAuthTokenCredentials | null
       try {
         refreshed = await this.getValidAccessToken(providerId, { ...context, forceRefresh: true })
+        if (this.stopping) throw new OAuthServiceError('OAuth runtime is stopping')
       } catch (error) {
         // A transient refresh failure propagates as a retry signal — but drain
         // the discarded 401 body first, or the underlying (undici) connection
@@ -428,13 +439,14 @@ export class OAuthRuntimeService extends BaseService {
         void response.body?.cancel?.()
         throw error
       }
-      if (refreshed?.accessToken) {
-        // Drain the discarded 401 body before retrying so the underlying (undici)
-        // connection is released instead of leaking one per forced refresh.
+      if (!refreshed?.accessToken) {
         void response.body?.cancel?.()
-        const retry = buildRequest(refreshed)
-        response = await doFetch(retry.input, retry.init)
+        throw new OAuthAuthenticationRequiredError(providerId, notSignedInMessage)
       }
+      // Release the first response before retrying with the refreshed credentials.
+      void response.body?.cancel?.()
+      const retry = buildRequest(refreshed)
+      response = await doFetch(retry.input, retry.init)
     }
 
     if (response.status === 401) {
@@ -443,11 +455,12 @@ export class OAuthRuntimeService extends BaseService {
     return response
   }
 
-  private clearSession(definition: OAuthRuntimeProviderDefinition, expectedRefreshToken?: string): Promise<void> {
-    return this.tokenStore.clear(definition.providerId, {
+  private async clearSession(definition: OAuthRuntimeProviderDefinition, expectedRefreshToken?: string): Promise<void> {
+    const cleared = await this.tokenStore.clear(definition.providerId, {
       disableProvider: definition.clearDisablesProvider,
       ...(expectedRefreshToken !== undefined ? { expectedRefreshToken } : {})
     })
+    if (cleared) definition.disposeSessionResources?.()
   }
 
   private refreshAccessToken(
