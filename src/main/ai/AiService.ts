@@ -1226,7 +1226,13 @@ export class AiService extends BaseService {
     preparedMessages: UIMessage[],
     signal: AbortSignal
   ): Promise<UIMessage[]> {
-    if (!hasImageInput(sourceMessages) || resolveMediaCapabilities(primary).image) return preparedMessages
+    if (
+      request.contextOwner === 'caller' ||
+      !hasImageInput(sourceMessages) ||
+      resolveMediaCapabilities(primary).image
+    ) {
+      return preparedMessages
+    }
 
     const configuredId = application.get('PreferenceService').get('chat.default_vision_model_id')
     if (!configuredId) throw new VisionRoutingError('not_configured')

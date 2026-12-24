@@ -32,7 +32,7 @@ jobs:
   validate:
     needs: metadata
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       CI: "true"
       NODE_OPTIONS: --max-old-space-size=8192
@@ -44,6 +44,12 @@ jobs:
       - uses: pnpm/action-setup@v5
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      - name: Install zsh for terminal integration tests
+        run: |
+          if ! command -v zsh >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq zsh
+          fi
       - name: Release quality gate
         run: |
           pnpm check:all
