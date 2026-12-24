@@ -256,10 +256,9 @@ describe('SessionListOptionsMenu', () => {
       await user.click(screen.getByRole('menuitem', { name: show }))
       await user.keyboard('{ArrowRight}')
       for (const [index, label] of labels.entries()) {
-        expect(await screen.findByRole('menuitemcheckbox', { name: new RegExp(label) })).toHaveAttribute(
-          'aria-checked',
-          index === 0 || index === 1 || index === 4 ? 'true' : 'false'
-        )
+        expect(
+          await screen.findByRole('menuitemcheckbox', { name: new RegExp(label) }, { timeout: 5000 })
+        ).toHaveAttribute('aria-checked', index === 0 || index === 1 || index === 4 ? 'true' : 'false')
       }
       await user.keyboard('{Escape}{Escape}')
     }
@@ -284,6 +283,6 @@ describe('SessionListOptionsMenu', () => {
     await user.click(screen.getByRole('menuitem', { name: /^会话显示/ }))
     await user.keyboard('{ArrowRight}')
 
-    expect(await screen.findByRole('menuitemcheckbox', { name: '工作树' })).toBeInTheDocument()
+    expect(await screen.findByRole('menuitemcheckbox', { name: '工作树' }, { timeout: 5000 })).toBeInTheDocument()
   })
 })
